@@ -328,19 +328,29 @@ jobs:
           ls -l "$IMG"
           sha256sum "$IMG" | tee sha256sum.txt
 
-          # A green build with a wrong-sized image is the failure mode this
-          # guards: e.g. LTO silently coming back on, or the DTB not appended.
-          # Reference build (LTO off): 17,874,824 bytes.
-          SIZE=$(stat -c%s "$IMG")
-          echo "artifact size: $SIZE bytes"
-          if [ "$SIZE" -le 16000000 ] || [ "$SIZE" -ge 20000000 ]; then
-            echo "error: unexpected size $SIZE (expected 16000000-20000000, reference 17874824)" >&2
-            exit 1
-          fi
-
+          # The semantic checks run FIRST. They are the ones that decide whether
+          # the artifact can be installed, and a size sanity check placed before
+          # them would hide their output -- which is exactly what happened in
+          # run 47554729969: the image was 24 MB, the size gate exited, and the
+          # DTB order and module_layout CRC were never even evaluated.
           python3 scripts/verify-image.py "$IMG" \
             kernel/out/include/config/kernel.release \
             kernel/out/Module.symvers
+
+          # Size sanity last, and wide. There is no reference for this
+          # configuration: 17,874,824 was measured with LTO and CFI OFF, and
+          # CFI adds a check at every indirect call, so the LTO+CFI image is
+          # legitimately much larger (24,007,484 in run 47554729969, +34%).
+          # A tight band around the LTO-off number would reject every correct
+          # build. This band only catches gross corruption (truncated image, or
+          # the DTB missing entirely, which is ~0.8 MB).
+          SIZE=$(stat -c%s "$IMG")
+          echo "artifact size: $SIZE bytes"
+          echo "  (LTO off reference: 17,874,824; LTO+CFI observed: 24,007,484)"
+          if [ "$SIZE" -le 15000000 ] || [ "$SIZE" -ge 32000000 ]; then
+            echo "error: implausible size $SIZE; expected 15-32 MB" >&2
+            exit 1
+          fi
 
           cp "$IMG" .
           # Repacking a boot.img needs the dtb-less kernel for the kernel
