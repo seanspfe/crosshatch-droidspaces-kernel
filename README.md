@@ -9,10 +9,27 @@ LineageOS device, so that branch is live rather than a stale fork.
 
 ## Status
 
-**Workflow committed but never triggered.** The author is still validating the
-artifact on a local 4-core build machine. Nothing here has produced a kernel yet.
-The `Run workflow` button is deliberately manual — do not wire this to `push`
-until the local build is confirmed to boot.
+**Built with LTO + CFI, matching the stock kernel.** An earlier version disabled
+LTO/CFI to work around the `el3` link failure. It was reproducible, but its
+artifact was not installable: `struct module` carries a `cfi_check` member under
+`CONFIG_CFI_CLANG` (`include/linux/module.h:353`), so disabling CFI changed
+`module_layout`'s CRC and every `.ko` in `/vendor/lib/modules` would have been
+refused at load time — no WiFi, no audio.
+
+The recipe now keeps LTO + CFI + SCS (with the `+el3` fix) and builds `modules`
+too. The trade-off is link time: gold does the LTO link single-threaded, so
+expect 1–2 hours.
+
+**Known gap: cgroup subsystem count.** The container config enables
+`CGROUP_DEVICE`, `CGROUP_NET_PRIO` and `CGROUP_PIDS`, which the stock kernel
+does not. `CGROUP_SUBSYS_COUNT` sizes arrays inside `struct cgroup`,
+`struct cgroup_subsys_state` and `struct css_set`
+(`include/linux/cgroup-defs.h:187,214,275,292`), and genksyms expands struct
+definitions recursively (`scripts/genksyms/genksyms.c:613`), so those structs'
+CRCs differ from stock. Whether that breaks a given vendor module depends on
+whether it imports a symbol whose signature mentions one of those structs. The
+build now asserts `module_layout`'s CRC and every built module's vermagic; it
+cannot assert the stock modules' CRCs, because it does not have them.
 
 ## Pinned versions
 
@@ -107,17 +124,56 @@ it should — paranoid-network enabled, paranoid-network line missing,
 
 Actions → **Build crosshatch kernel (Droidspaces)** → *Run workflow*.
 
-Inputs: `apply_droidspaces_patches` (`true`/`false`, default `true`).
+Runs on `push` to `main` and on manual dispatch. Expect 1–2 hours: the LTO link
+is the long pole.
 
-Outputs, uploaded as artifacts:
+Outputs:
 
-- `crosshatch-Image.lz4-dtb` — the kernel image
-- `crosshatch-logs` — `build.log`, `merged.config`, `kernel-head.txt`
-  (resolved commit), `artifact.txt` (size + sha256), `droidspaces-applied.diff`
+- a **release**, tagged with the kernel release and run number, carrying the
+  kernel image, every built `.ko`, and the checksums. Artifact retention is 90
+  days, which is shorter than a kernel stays useful.
+- artifacts: the kernel image plus `sha256sum.txt`, `clang-version.txt`,
+  `kernel-rev.txt`, and the built modules.
 
-The job summary records the resolved kernel commit, the clang version actually
-used, and the artifact size and sha256, so a later run can be compared against
-the build that was known to boot.
+The job log records the resolved kernel commit, the clang version actually used,
+the vermagic, the `module_layout` CRC, the artifact size and its sha256.
+
+## Gates
+
+Everything cheap runs before the build, because the LTO link takes over an hour
+and a wrong config or a wrong vermagic invalidates the artifact anyway:
+
+| Order | Step | Catches |
+|---|---|---|
+| 12 | `Configure` | — |
+| 13 | `Assert kernel config` | container features missing, LTO/CFI off, dropped symbols |
+| 14 | `Assert vermagic` | tree dirty at configure time |
+| 15 | `Build` | — |
+| 16 | `Verify artifact` | DTB order, vermagic, `module_layout` CRC, image size |
+| 17 | `Collect modules` | a `.ko` whose vermagic does not match this kernel |
+
+`scripts/verify-config.sh` was validated in both directions: a known-good config
+passes every check, and each deliberately broken variant fails exactly the check
+it should — paranoid-network enabled or missing, `QCA_CLD_WLAN=m`, missing
+`NET_NS`, missing `USER_NS`, missing `IP6_NF_NAT` (NAT66), missing `NF_NAT_IPV4`
+(legacy IPv4 NAT), missing appended-DTB, `LTO_NONE=y`, `CFI_CLANG` off,
+`LTO_CLANG` off, `SHADOW_CALL_STACK` off, and a 4.9-nonexistent symbol present.
+
+`scripts/verify-image.py` checks the artifact and was validated the same way: a
+wrong `module_layout` CRC, a missing `module_layout` entry, a missing
+`Module.symvers`, a reversed DTB order, and a `-dirty` release string each fail
+with exit 1 and a message naming the cause.
+
+The vermagic is read from `kernel.release` rather than searched for in the
+image. `VERMAGIC_STRING` is a module attribute
+(`include/linux/vermagic.h: MODULE_INFO(vermagic, VERMAGIC_STRING)`) and the
+Image inside `Image.lz4-dtb` is LZ4-compressed, so searching the artifact either
+finds an unrelated string (`linux_banner` also starts with the same
+`UTS_RELEASE`) or nothing at all. The DTB check reads the image directly because
+the DTB is appended uncompressed.
+
+The `module_layout` CRC comes from `Module.symvers`, which modpost writes as
+`0x%08x\t<name>\t<module>\t<export>` (`scripts/mod/modpost.c:2408`).
 
 ## Notes
 

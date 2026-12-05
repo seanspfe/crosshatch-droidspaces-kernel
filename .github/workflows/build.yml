@@ -171,7 +171,11 @@ jobs:
           echo "HEAD=$(git rev-parse HEAD)"
           test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
 
-      - name: Build
+      # Configuring is split out from building on purpose. The LTO link takes
+      # well over an hour, so a config that is wrong -- or a fragment symbol
+      # Kconfig silently dropped -- must fail in seconds, not after the build.
+      # This also gives us .config early enough to assert on it below.
+      - name: Configure
         run: |
           set -euo pipefail
           cd kernel
@@ -180,6 +184,35 @@ jobs:
           export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
           export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
+
+      - name: Assert kernel config
+        run: bash scripts/verify-config.sh kernel/out/.config
+
+      # kernelrelease only evaluates setlocalversion, so this is instant. It
+      # runs before the build because a wrong suffix invalidates the artifact:
+      # modules refuse to load against a kernel whose vermagic they do not match.
+      - name: Assert vermagic
+        run: |
+          set -euo pipefail
+          cd kernel
+          got=$(make -s O=out kernelrelease)
+          want="4.9.337-gdf5cccf77f2a"
+          echo "kernelrelease: $got"
+          if [ "$got" != "$want" ]; then
+            echo "error: vermagic mismatch: got '$got', want '$want'" >&2
+            echo "modules in /vendor/lib/modules would refuse to load" >&2
+            exit 1
+          fi
+          echo "  ok   vermagic matches the stock kernel"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
           # LTO is required (CFI depends on it, and CFI changes struct module's
           # layout, which decides module_layout's CRC). clang r416183b's LTO
           # backend re-assembles bpi.S "smc #0" without +el3 and gold aborts;
@@ -189,9 +222,6 @@ jobs:
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             KCFLAGS="-Xclang -target-feature -Xclang +el3" \
             Image.lz4-dtb modules 2>&1 | tee /tmp/build.log
-
-      - name: Assert kernel config
-        run: bash scripts/verify-config.sh kernel/out/.config
 
       - name: Verify artifact
         run: |
@@ -211,7 +241,9 @@ jobs:
             exit 1
           fi
 
-          python3 scripts/verify-image.py "$IMG" kernel/out/include/config/kernel.release
+          python3 scripts/verify-image.py "$IMG" \
+            kernel/out/include/config/kernel.release \
+            kernel/out/Module.symvers
 
           cp "$IMG" .
 

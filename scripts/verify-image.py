@@ -25,6 +25,10 @@ EXPECTED_ORDER = ["v2.1", "v2"]
 # CONFIG_LOCALVERSION_AUTO and the pinned kernel commit, so it is checked
 # separately against the release file.
 EXPECTED_ABI_TAIL = "SMP preempt mod_unload modversions aarch64"
+# The stock LineageOS kernel for crosshatch. Every .ko in /vendor/lib/modules
+# was built against this value, and kernel/module.c:check_version() compares it
+# before anything else.
+EXPECTED_MODULE_LAYOUT_CRC = "0xacc7b7a2"
 
 
 def check_dtb_order(raw):
@@ -103,15 +107,65 @@ def check_release(release_path, config_path):
     print("  ok   ABI tail matches the official kernel")
 
 
+def check_module_layout_crc(symvers_path):
+    """Assert module_layout's CRC matches the stock kernel.
+
+    kernel/module.c:check_version() compares the CRC of every symbol a module
+    imports, and check_modstruct_version() looks at module_layout first
+    (kernel/module.c:1327). A mismatch means every .ko in /vendor/lib/modules
+    is refused with "disagrees about version of symbol module_layout" -- the
+    device boots with no WiFi and no audio.
+
+    This is the assertion that catches an accidental ABI change (CFI off, a
+    struct member moved) even when the build itself is perfectly green.
+    """
+    if not os.path.isfile(symvers_path):
+        sys.exit(f"FAIL: {symvers_path} not found; cannot verify module_layout CRC")
+
+    # modpost writes Module.symvers as "0x%08x\t<name>\t<module>\t<export>"
+    # (scripts/mod/modpost.c:2408).
+    crc = None
+    for line in open(symvers_path, errors="replace"):
+        f = line.rstrip("\n").split("\t")
+        if len(f) >= 2 and f[1] == "module_layout":
+            crc = f[0]
+            break
+
+    if crc is None:
+        sys.exit(
+            "FAIL: no module_layout entry in Module.symvers\n"
+            "  This symbol is exported by kernel/module.c under CONFIG_MODVERSIONS;\n"
+            "  its absence means the build did not produce a versioned kernel."
+        )
+
+    print(f"module_layout CRC: {crc}")
+    if crc != EXPECTED_MODULE_LAYOUT_CRC:
+        sys.exit(
+            "FAIL: module_layout CRC does not match the stock kernel\n"
+            f"  want: {EXPECTED_MODULE_LAYOUT_CRC}\n"
+            f"  got : {crc}\n"
+            "Every .ko in /vendor/lib/modules would fail with\n"
+            '  "disagrees about version of symbol module_layout"\n'
+            "and the device would boot with no WiFi and no audio.\n"
+            "Common causes: CONFIG_CFI_CLANG off (struct module carries a\n"
+            "cfi_check member under it, include/linux/module.h:353), or a\n"
+            "changed CGROUP_SUBSYS_COUNT (it sizes arrays inside struct cgroup\n"
+            "and struct css_set)."
+        )
+    print("  ok   module_layout CRC matches the stock kernel")
+
+
 def main():
-    if len(sys.argv) not in (2, 3):
-        sys.exit("usage: verify-image.py <Image.lz4-dtb> [kernel.release]")
+    if len(sys.argv) not in (2, 3, 4):
+        sys.exit(
+            "usage: verify-image.py <Image.lz4-dtb> [kernel.release] [Module.symvers]"
+        )
     img = sys.argv[1]
     raw = open(img, "rb").read()
     print(f"image size: {len(raw)} bytes")
     check_dtb_order(raw)
 
-    if len(sys.argv) == 3:
+    if len(sys.argv) >= 3:
         release = sys.argv[2]
         # release is <objtree>/include/config/kernel.release.
         # dirname = <objtree>/include/config, so two levels up is <objtree>.
@@ -121,6 +175,11 @@ def main():
         check_release(release, config)
     else:
         print("note: no kernel.release given, vermagic not checked")
+
+    if len(sys.argv) == 4:
+        check_module_layout_crc(sys.argv[3])
+    else:
+        print("note: no Module.symvers given, module_layout CRC not checked")
 
     print("image verification passed")
 
