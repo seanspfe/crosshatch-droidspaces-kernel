@@ -94,20 +94,39 @@ jobs:
           clang/bin/clang --version | head -2 | tee -a clang-version.txt
 
       # CROSS_COMPILE_ARM32 is mandatory for the compat vDSO.
+      # AOSP's +archive endpoint silently omits the gcc driver: the tarball has
+      # bin/*-gcc-ar, bin/*-ld.gold and libexec/.../cc1, but no bin/*-gcc and no
+      # bin/real-*-gcc. Unpacking it yields a toolchain that cannot compile, and
+      # the failure only surfaces as "gcc64 missing". Clone the repos instead.
+      #
+      # The clone's bin/<triple>-gcc is a python2 wrapper (#!/usr/bin/python),
+      # which does not exist on ubuntu-22.04. Point the driver name at
+      # bin/real-<triple>-gcc (the actual ELF) so no interpreter is involved.
+      # Only gcc and g++ carry the real- prefix; ld/ar/as/nl/etc. are plain.
       - name: Fetch AOSP GCC 4.9
         run: |
           set -euo pipefail
-          for pair in "aarch64/aarch64-linux-android-4.9:gcc64" \
-                      "arm/arm-linux-androideabi-4.9:gcc32"; do
-            src="${pair%%:*}"; dst="${pair##*:}"
-            curl -sSL --retry 5 --retry-delay 5 -o "gcc-$dst.tar.gz" \
-              "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/$src/+archive/refs/tags/android-12.1.0_r27.tar.gz"
-            gzip -t "gcc-$dst.tar.gz"
-            mkdir -p "$dst" && tar xzf "gcc-$dst.tar.gz" -C "$dst"
-            rm -f "gcc-$dst.tar.gz"
-          done
-          test -x gcc64/bin/aarch64-linux-android-gcc || { echo "gcc64 missing"; exit 1; }
-          test -x gcc32/bin/arm-linux-androideabi-gcc || { echo "gcc32 missing"; exit 1; }
+          fetch_gcc() {
+            repo=$1 dst=$2 triple=$3
+            git clone -q --depth=1 -b lineage-19.1 \
+              "https://github.com/LineageOS/${repo}.git" "$dst"
+            real="$dst/bin/real-${triple}-gcc"
+            if [ ! -x "$real" ]; then
+              echo "error: $real missing after clone" >&2
+              ls -l "$dst/bin" | head -20 >&2
+              exit 1
+            fi
+            file "$real" | grep -q ELF \
+              || { echo "error: $real is not an ELF binary" >&2; exit 1; }
+            # Replace the python2 wrapper with a link to the real driver.
+            ln -sf "real-${triple}-gcc" "$dst/bin/${triple}-gcc"
+            ln -sf "real-${triple}-g++" "$dst/bin/${triple}-g++"
+            "$dst/bin/${triple}-gcc" --version | head -1 | tee "$dst-version.txt"
+          }
+          fetch_gcc android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 \
+                    gcc64 aarch64-linux-android
+          fetch_gcc android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 \
+                    gcc32 arm-linux-androideabi
 
       - name: Apply Droidspaces kernel patches
         run: |
