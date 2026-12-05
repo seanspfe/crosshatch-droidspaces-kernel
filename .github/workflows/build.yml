@@ -24,6 +24,25 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 240
+    # Every make invocation in this job needs these three, and a step that
+    # forgot them would not fail at once: arch/arm64/Makefile only checks for
+    # $(CROSS_COMPILE_ARM32)gcc when CC is not clang, so a make without
+    # CC=clang aborts with "arm-linux-androideabi-gcc not found" while the same
+    # make with CC=clang is fine (it needs only ld, which the AOSP prebuilt
+    # has). Setting them once here removes that trap.
+    # PATH and LD_LIBRARY_PATH stay per-step because they prepend to values
+    # that already exist.
+    #
+    # LD_LIBRARY_PATH is repeated at job level for one reason: it bit us.
+    # It was only exported inside Configure, and `export` does not carry
+    # between steps, so Build ran without it and gold failed to dlopen
+    # LLVMgold.so (Makefile:648 passes `-plugin LLVMgold.so` as a bare name).
+    # clang/lib64 also holds libLLVM-12git.so, which the plugin needs.
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: ${{ github.workspace }}/gcc64/bin/aarch64-linux-android-
+      CROSS_COMPILE_ARM32: ${{ github.workspace }}/gcc32/bin/arm-linux-androideabi-
+      LD_LIBRARY_PATH: ${{ github.workspace }}/clang/lib64
     steps:
       - uses: actions/checkout@v4
 
@@ -203,15 +222,10 @@ jobs:
           set -euo pipefail
           cd kernel
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          export ARCH=arm64
-          export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
-          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
-          # LTO links with `gold -plugin LLVMgold.so`. gold dlopen()s that
-          # plugin by bare name, so it resolves through the dynamic loader, not
-          # through PATH. The clang prebuilt ships LLVMgold.so in lib64, which
-          # is not on the default search path; without this the link dies with
-          #   LLVMgold.so: could not load plugin library: No such file or directory
-          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/clang/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # LD_LIBRARY_PATH and the CROSS_COMPILE_* variables come from the
+          # job-level env. Assert the plugin is present before any link runs:
+          # Makefile:648 passes `-plugin LLVMgold.so` as a bare name, so a
+          # missing or wrong-version plugin only surfaces at link time.
           ls -l "$GITHUB_WORKSPACE/clang/lib64/LLVMgold.so"
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
 
@@ -236,18 +250,50 @@ jobs:
       # kconfig print its menu to stdout and abort, so `make -s ... kernelrelease`
       # returned "*" and then "4.9.337" instead of the real string -- a failed
       # assertion that said nothing about vermagic. The file is what Kbuild
-      # itself uses, so reading it is both cheaper and truer.
+      # itself uses (Makefile:410), so reading it is both cheaper and truer.
+      #
+      # Two separate facts are checked, because they fail differently:
+      #   1. the suffix matches this HEAD, so a "-dirty" tree is caught;
+      #   2. HEAD is the commit the stock .ko were built against, so a moved
+      #      branch head cannot silently pass. Deriving the expectation from
+      #      HEAD alone would make (1) always true and let (2) through.
       - name: Assert vermagic
         run: |
           set -euo pipefail
           REL=kernel/out/include/config/kernel.release
           test -s "$REL" || { echo "$REL not produced by Configure"; exit 1; }
           got=$(cat "$REL")
-          want="4.9.337-gdf5cccf77f2a"
+
+          head=$(cd kernel && git rev-parse HEAD)
+          short=$(printf '%.12s' "$head")
+          want="4.9.337-g${short}"
+          # The stock kernel string, which every .ko in /vendor was built
+          # against. Changing it requires also changing what those modules see.
+          stock="4.9.337-gdf5cccf77f2a"
+
           echo "kernelrelease: $got"
+          echo "HEAD:          $head"
+          echo "expected:      $want"
+          echo "stock:         $stock"
+
+          if [ "$want" != "$stock" ]; then
+            echo "error: HEAD moved off the stock kernel commit" >&2
+            echo "  stock .ko carry vermagic '$stock'; this tree would produce '$want'" >&2
+            echo "  update KERNEL_COMMIT and re-verify against the stock modules" >&2
+            exit 1
+          fi
+
           if [ "$got" != "$want" ]; then
             echo "error: vermagic mismatch: got '$got', want '$want'" >&2
-            echo "modules in /vendor/lib/modules would refuse to load" >&2
+            case "$got" in
+              *-dirty)
+                echo "  the tree was dirty at build time; modules would refuse to load" >&2 ;;
+              *-g*)
+                echo "  LOCALVERSION differs from the stock kernel" >&2 ;;
+              *)
+                echo "  no git suffix: CONFIG_LOCALVERSION_AUTO is off, or" >&2
+                echo "  setlocalversion did not run" >&2 ;;
+            esac
             exit 1
           fi
           echo "  ok   vermagic matches the stock kernel"
@@ -257,9 +303,6 @@ jobs:
           set -euo pipefail
           cd kernel
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          export ARCH=arm64
-          export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
-          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
           # LTO is required (CFI depends on it, and CFI changes struct module's
           # layout, which decides module_layout's CRC). clang r416183b's LTO
           # backend re-assembles bpi.S "smc #0" without +el3 and gold aborts;
