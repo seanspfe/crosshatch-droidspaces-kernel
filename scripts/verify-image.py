@@ -46,23 +46,36 @@ def check_dtb_order(raw):
 
 
 def check_vermagic(raw):
-    idx = raw.find(b"4.9.337")
-    while idx != -1:
-        seg = raw[idx:idx + len(EXPECTED_VERMAGIC) + 32].split(b"\x00")[0]
-        if seg.startswith(b"4.9.337"):
-            print("vermagic:", seg.decode("utf-8", "replace"))
-            if seg != EXPECTED_VERMAGIC:
-                sys.exit(
-                    "FAIL: vermagic mismatch\n"
-                    f"  want: {EXPECTED_VERMAGIC.decode()}\n"
-                    f"  got : {seg.decode('utf-8', 'replace')}\n"
-                    "A '-dirty' suffix means the kernel tree had uncommitted\n"
-                    "changes at build time. Commit them before building."
-                )
-            print("  ok   vermagic matches the official kernel")
-            return
-        idx = raw.find(b"4.9.337", idx + 1)
-    sys.exit("FAIL: vermagic string not found in the image")
+    # "4.9.337" appears in several unrelated strings inside the image, most
+    # notably linux_banner:
+    #   Linux version 4.9.337-gdf5cccf77f2a (runner@fv-az123) (clang ...) #1 SMP ...
+    # Taking the first hit and reading a NUL-terminated run picks up that banner
+    # and reports a bogus mismatch. The vermagic string is the one that ends in
+    # the module ABI tail, so require that tail rather than just the prefix.
+    idx = raw.find(EXPECTED_VERMAGIC)
+    if idx == -1:
+        # The exact expected string is absent. Show the closest real vermagic
+        # rather than linux_banner: look for the ABI tail that only the vermagic
+        # string carries.
+        tail = b" SMP preempt mod_unload modversions aarch64"
+        cand = raw.find(tail)
+        if cand != -1:
+            start = max(0, cand - 80)
+            seg = raw[start:cand + len(tail)]
+            # Walk back to the start of the version token.
+            v = seg.rfind(b"4.9.337")
+            if v != -1:
+                seg = seg[v:]
+            sys.exit(
+                "FAIL: vermagic mismatch\n"
+                f"  want: {EXPECTED_VERMAGIC.decode()}\n"
+                f"  got : {seg.decode('utf-8', 'replace')}\n"
+                "A '-dirty' suffix means the kernel tree had uncommitted\n"
+                "changes at build time. Commit them before building."
+            )
+        sys.exit("FAIL: no vermagic string (ABI tail) found in the image")
+    print("vermagic:", EXPECTED_VERMAGIC.decode())
+    print("  ok   vermagic matches the official kernel")
 
 
 def main():
