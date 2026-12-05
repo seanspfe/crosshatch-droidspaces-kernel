@@ -99,7 +99,17 @@ jobs:
             find clang -maxdepth 2 -name 'LLVMgold.so' >&2
             exit 1
           }
-          echo "LLVMgold: $(ls -l clang/lib64/LLVMgold.so)"
+          # The plugin must be the one from THIS clang, not some LLVM the host
+          # happens to ship. A system llvm-dev installs /usr/lib/LLVMgold.so
+          # and gold would silently pick that up, linking clang-12 bitcode with
+          # a different LLVM -- which changes the output without any error.
+          # The version string is baked into the .so, so this needs no link.
+          if ! strings clang/lib64/LLVMgold.so | grep -q 'clang version 12\.0\.5'; then
+            echo "LLVMgold.so is not the clang 12.0.5 build:" >&2
+            strings clang/lib64/LLVMgold.so | grep -E 'clang version|LLVM version' | head -5 >&2
+            exit 1
+          fi
+          echo "LLVMgold: $(ls -l clang/lib64/LLVMgold.so) (clang 12.0.5)"
           # The build id (r416183b) lives in AndroidVersion.txt, not in
           # `clang --version`, which only prints the LLVM revision hash.
           cat clang/AndroidVersion.txt | tee clang-version.txt

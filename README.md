@@ -20,16 +20,27 @@ The recipe now keeps LTO + CFI + SCS (with the `+el3` fix) and builds `modules`
 too. The trade-off is link time: gold does the LTO link single-threaded, so
 expect 1–2 hours.
 
-**Known gap: cgroup subsystem count.** The container config enables
-`CGROUP_DEVICE`, `CGROUP_NET_PRIO` and `CGROUP_PIDS`, which the stock kernel
-does not. `CGROUP_SUBSYS_COUNT` sizes arrays inside `struct cgroup`,
-`struct cgroup_subsys_state` and `struct css_set`
-(`include/linux/cgroup-defs.h:187,214,275,292`), and genksyms expands struct
-definitions recursively (`scripts/genksyms/genksyms.c:613`), so those structs'
-CRCs differ from stock. Whether that breaks a given vendor module depends on
-whether it imports a symbol whose signature mentions one of those structs. The
-build now asserts `module_layout`'s CRC and every built module's vermagic; it
-cannot assert the stock modules' CRCs, because it does not have them.
+**cgroup subsystem count does not matter here, and this was checked rather
+than assumed.** The container config enables `CGROUP_DEVICE`,
+`CGROUP_NET_PRIO` and `CGROUP_PIDS`, which stock does not. `CGROUP_SUBSYS_COUNT`
+sizes arrays inside `struct cgroup`, `struct cgroup_subsys_state` and
+`struct css_set` (`include/linux/cgroup-defs.h:187,214,275,292`), and genksyms
+expands struct definitions recursively (`scripts/genksyms/genksyms.c:613`), so
+those structs' CRCs do differ from stock.
+
+That only matters if a stock module imports a symbol whose signature mentions
+one of them. All ten `.ko` in `/vendor/lib/modules` were checked: **none
+references any cgroup symbol.** The only ABI symbol all ten share is
+`module_layout`, which is exactly what the build asserts. So the container
+features are kept without any module risk.
+
+**The LLVMgold plugin must be clang 12's, not whatever LLVM the host has.**
+`Makefile:648` passes `-plugin LLVMgold.so` as a bare filename and gold
+`dlopen()`s it, so it resolves through the dynamic loader. A host with
+`llvm-dev` installed has `/usr/lib/LLVMgold.so` pointing at its own LLVM, and
+gold would silently use that to link clang-12 bitcode — no error, different
+output. The workflow therefore sets `LD_LIBRARY_PATH` to `clang/lib64` and
+asserts the version string baked into the plugin says `clang version 12.0.5`.
 
 ## Pinned versions
 
