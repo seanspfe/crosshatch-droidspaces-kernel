@@ -267,17 +267,28 @@ jobs:
         run: |
           bash scripts/verify-config.sh kernel/out/.config
 
-          # struct module has nine conditional members (include/linux/module.h).
-          # Any of them flipping changes sizeof(struct module), which changes
-          # module_layout's CRC and makes every .ko in /vendor refuse to load.
-          # Print them so a CRC mismatch can be attributed without guessing:
-          # the build only asserts the CRC, not what produced it.
+          # struct module has nine conditional members (include/linux/module.h),
+          # and nine structs are embedded in it by value. Any of them flipping
+          # changes module_layout's CRC and makes every .ko in /vendor refuse to
+          # load. Print them so a CRC mismatch can be attributed without
+          # guessing: the build only asserts the CRC, not what produced it.
+          #
+          # The embedded structs matter as much as the #ifdefs: struct mutex
+          # gains owner+osq under CONFIG_MUTEX_SPIN_ON_OWNER and magic under
+          # DEBUG_MUTEXES, and struct mod_kallsyms depends on KALLSYMS. Those
+          # can change a nested layout while sizeof(struct module) stays 896,
+          # because alignment padding absorbs the difference -- which is exactly
+          # the state this build is in.
           echo "== struct module inputs"
           for s in MODULES_TREE_LOOKUP LIVEPATCH CFI_CLANG CFI_CLANG_SHADOW SYSFS \
                    UNUSED_SYMBOLS MODULE_SIG MODULE_SIG_ALL GENERIC_BUG KALLSYMS \
                    KALLSYMS_ALL MODVERSIONS MODULE_UNLOAD SMP PREEMPT LTO_CLANG \
-                   SHADOW_CALL_STACK; do
-            printf '  %-24s %s\n' "$s" \
+                   SHADOW_CALL_STACK ARM64_MODULE_PLTS RANDOMIZE_BASE \
+                   DEBUG_MUTEXES MUTEX_SPIN_ON_OWNER DEBUG_LOCK_ALLOC \
+                   PROVE_LOCKING LOCKDEP ARCH_SUPPORTS_ATOMIC_RMW \
+                   TRACEPOINTS JUMP_LABEL TRACING EVENT_TRACING \
+                   DYNAMIC_FTRACE FTRACE_MCOUNT_RECORD; do
+            printf '  %-26s %s\n' "$s" \
               "$(grep -E "^(CONFIG_$s=|# CONFIG_$s is not set)" kernel/out/.config | head -1 || echo '(absent)')"
           done
 
@@ -372,7 +383,11 @@ jobs:
           # and a step that exits first leaves the artifact upload with
           # nothing to upload.
           cp "$IMG" .
-          cp kernel/out/.config .
+          # Rename .config on the way out: actions/upload-artifact skips
+          # dotfiles by default, so a file literally named .config never
+          # reached the artifact in run 47561426600 even though the copy here
+          # succeeded. build.config is the same bytes under a visible name.
+          cp kernel/out/.config build.config
           cp kernel/out/Module.symvers .
           cp kernel/out/include/config/kernel.release .
           # Repacking a boot.img needs the dtb-less kernel for the kernel
@@ -488,7 +503,7 @@ jobs:
           path: |
             Image.lz4
             Image.lz4-dtb
-            .config
+            build.config
             Module.symvers
             kernel.release
             out-modules/*.ko
