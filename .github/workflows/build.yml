@@ -65,7 +65,7 @@ jobs:
           # having less swap.
           free_gb=$(df --output=avail -BG /mnt | tail -1 | tr -dc '0-9')
           echo "free on /mnt: ${free_gb}G"
-          want=16
+          want=24
           # Leave 4G for the build tree, the image and the toolchain.
           max=$((free_gb - 4))
           if [ "$max" -lt 4 ]; then
@@ -385,6 +385,29 @@ jobs:
           # them would hide their output -- which is exactly what happened in
           # run 47554729969: the image was 24 MB, the size gate exited, and the
           # DTB order and module_layout CRC were never even evaluated.
+          # sizeof(struct module) is the concrete number behind module_layout's
+          # CRC: the CRC is a hash, so a mismatch says nothing about why. The
+          # stock .ko in /vendor carries the struct in .gnu.linkonce.this_module
+          # and that section is 0x380 = 896 bytes. Matching 896 means a field's
+          # type differs; a larger value means a whole field was added, which
+          # narrows the search immediately.
+          #
+          # This runs before verify-image.py because that step exits on a CRC
+          # mismatch, and this is the number that explains the mismatch.
+          echo "== sizeof(struct module)"
+          any_ko=$(find kernel/out -name '*.ko' | head -1)
+          if [ -n "$any_ko" ]; then
+            size_hex=$(objdump -h "$any_ko" | awk '$2 == ".gnu.linkonce.this_module" {print $3}')
+            if [ -n "$size_hex" ]; then
+              echo "  .gnu.linkonce.this_module: 0x$size_hex = $((16#$size_hex)) bytes"
+              echo "  stock:                     0x380 = 896 bytes"
+            else
+              echo "  section not found in $any_ko" >&2
+            fi
+          else
+            echo "  no .ko found to measure" >&2
+          fi
+
           python3 scripts/verify-image.py "$IMG" \
             kernel/out/include/config/kernel.release \
             kernel/out/Module.symvers
