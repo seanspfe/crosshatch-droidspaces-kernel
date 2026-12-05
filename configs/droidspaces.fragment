@@ -108,17 +108,18 @@ CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES="qcom/sdm845-v2.1 qcom/sdm845-v2"
 # vermagic/CRCs problems that appear when only the kernel is replaced.
 CONFIG_QCA_CLD_WLAN=y
 
-# clang12 + gold LTO fails on bpi.S inline asm (instruction requires: el3).
-# Disable LTO/CFI: neither affects container features.
-# CONFIG_LTO_CLANG is not set
-# CONFIG_LTO_CLANG_FULL is not set
-# CONFIG_LTO_CLANG_THIN is not set
-CONFIG_LTO_NONE=y
-# CONFIG_CFI_CLANG is not set
-# SHADOW_CALL_STACK is a member of a choice ("Return-oriented programming
-# (ROP) protection"), not a standalone bool. b1c1_defconfig sets it =y, and a
-# choice member cannot be turned off by writing "# ... is not set" -- the
-# choice needs an explicit winning member. ROP_PROTECTION_NONE is that member
-# and is the choice's own default.
-CONFIG_ROP_PROTECTION_NONE=y
-# CONFIG_SHADOW_CALL_STACK is not set
+# ---- keep LTO/CFI/SCS as the official kernel has them ------------------
+# These are NOT optional. CONFIG_CFI_CLANG adds cfi_check to struct module
+# (include/linux/module.h:353), so turning it off changes module_layout's CRC
+# and every .ko in /vendor/lib/modules is refused at load time. The official
+# kernel has LTO_CLANG=y + CFI_CLANG=y + SHADOW_CALL_STACK=y; we keep all three.
+#
+# LTO on this tree needs a workaround: clang r416183b's LTO backend re-assembles
+# the bpi.S "smc #0" inline asm without the +el3 feature and gold aborts with
+# "instruction requires: el3". The build step passes
+#   KCFLAGS="-Xclang -target-feature -Xclang +el3"
+# which the assembler honours while the driver layer ignores it (it prints a
+# harmless "not a recognized feature" warning).
+#
+# Deliberately no "# CONFIG_LTO_CLANG is not set" here: b1c1_defconfig already
+# enables it and we must not override.

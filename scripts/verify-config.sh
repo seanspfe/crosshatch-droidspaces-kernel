@@ -103,38 +103,19 @@ for s in BUILD_ARM64_APPENDED_DTB_IMAGE KERNEL_LZ4 MODVERSIONS; do
 	require_y "$s"
 done
 
-# LTO stays OFF on this tree. clang r416183b's LTO backend re-assembles the
-# bpi.S "smc #0" inline asm without the +el3 feature and gold aborts with
-# "instruction requires: el3". LD=ld.lld is not an option either: this tree's
-# Makefile hard-requires gold >= 1.12.
-# The trade-off is that CFI_CLANG (which depends on LTO_CLANG) is off too, so
-# this image is less hardened than the stock LineageOS one. Container features
-# are unaffected.
-for s in LTO_CLANG LTO LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG; do
-	if grep -qx "CONFIG_$s=y" "$config"; then
-		fail "CONFIG_$s=y (clang12+gold cannot link this tree with LTO)"
-	else
-		pass "CONFIG_$s is off"
-	fi
+# LTO/CFI/SCS must stay ON, matching the official kernel. CFI_CLANG adds
+# cfi_check to struct module (include/linux/module.h:353), so turning it off
+# changes module_layout's CRC and every .ko in /vendor/lib/modules is refused.
+for s in LTO LTO_CLANG CFI CFI_CLANG SHADOW_CALL_STACK; do
+	require_y "$s"
 done
-require_y LTO_NONE
-
-# SHADOW_CALL_STACK is a member of the "Return-oriented programming (ROP)
-# protection" choice, not a standalone bool, and b1c1_defconfig selects it.
-# A choice member cannot be deselected by writing "# ... is not set" -- the
-# choice needs a different winning member. ROP_PROTECTION_NONE is that member,
-# and it is the choice's own default, so assert on it rather than on the
-# member it replaces.
-if grep -qx 'CONFIG_ROP_PROTECTION_NONE=y' "$config"; then
-	pass "CONFIG_ROP_PROTECTION_NONE=y (ROP choice resolved to None)"
+if grep -qx 'CONFIG_LTO_NONE=y' "$config"; then
+	fail "CONFIG_LTO_NONE=y (LTO must stay on to keep CFI and the module ABI)"
 else
-	fail "CONFIG_ROP_PROTECTION_NONE is not =y; the ROP choice would keep SHADOW_CALL_STACK"
+	pass "CONFIG_LTO_NONE is off"
 fi
-if grep -qx 'CONFIG_SHADOW_CALL_STACK=y' "$config"; then
-	fail "CONFIG_SHADOW_CALL_STACK=y (expected the ROP choice to be None)"
-else
-	pass "CONFIG_SHADOW_CALL_STACK is off"
-fi
+# CFI_CLANG_SHADOW is `default y` under CFI_CLANG; assert it resolved.
+require_y CFI_CLANG_SHADOW
 
 echo "== symbols that do not exist in 4.9 (must be absent)"
 # Written down because they are easy to copy in from a 5.x/6.x guide. Kconfig

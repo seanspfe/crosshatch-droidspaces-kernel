@@ -6,7 +6,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   # Pinned so the artifact is reproducible and the vermagic below stays valid.
@@ -180,7 +180,15 @@ jobs:
           export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
           export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
-          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- Image.lz4-dtb
+          # LTO is required (CFI depends on it, and CFI changes struct module's
+          # layout, which decides module_layout's CRC). clang r416183b's LTO
+          # backend re-assembles bpi.S "smc #0" without +el3 and gold aborts;
+          # KCFLAGS steers the assembler without affecting the driver layer.
+          # `modules` is required too: the techpack audio codecs are =m and must
+          # be flashed alongside the kernel.
+          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            KCFLAGS="-Xclang -target-feature -Xclang +el3" \
+            Image.lz4-dtb modules 2>&1 | tee /tmp/build.log
 
       - name: Assert kernel config
         run: bash scripts/verify-config.sh kernel/out/.config
@@ -207,11 +215,85 @@ jobs:
 
           cp "$IMG" .
 
+      # The kernel alone is not installable: /vendor/lib/modules ships 10 .ko
+      # whose vermagic and CRCs must match this exact kernel. Collect ours.
+      - name: Collect modules
+        run: |
+          set -euo pipefail
+          mkdir -p out-modules
+          find kernel/out -name '*.ko' -print0 | xargs -0 -r cp -t out-modules/
+          ls -l out-modules | head -20
+          count=$(find out-modules -name '*.ko' | wc -l)
+          echo "module count: $count"
+          test "$count" -gt 0 || { echo "no modules produced"; exit 1; }
+          # Every module must carry this kernel's vermagic or it will be refused.
+          want=$(cat kernel/out/include/config/kernel.release)
+          echo "expected vermagic release: $want"
+          fail=0
+          for ko in out-modules/*.ko; do
+            got=$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}')
+            if [ "$got" != "$want" ]; then
+              echo "MISMATCH $ko: $got != $want"; fail=1
+            fi
+          done
+          test "$fail" -eq 0 || exit 1
+          echo "all modules match the kernel release"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Image.lz4-dtb-crosshatch
           path: |
             Image.lz4-dtb
+            out-modules/*.ko
             sha256sum.txt
             clang-version.txt
+            kernel-rev.txt
+
+      # A release is the only place a phone owner can pick this up without a
+      # GitHub login, and artifact retention (90 days) is shorter than a kernel
+      # is useful. Tag with the kernel release plus a run-unique suffix.
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(cat kernel/out/include/config/kernel.release)
+          tag="${release}-droidspaces-${GITHUB_RUN_NUMBER}"
+          echo "tag: $tag"
+
+          # Build the flashable boot.img only if a Magisk-patched template is
+          # available; without one the kernel and modules are still useful.
+          notes=/tmp/notes.md
+          {
+            echo "Kernel release: \`${release}\`"
+            echo
+            echo "Kernel commit: \`$(cat kernel-rev.txt)\`"
+            echo
+            echo "Clang: $(sed -n '2p' clang-version.txt)"
+            echo
+            echo "Artifacts:"
+            echo "- \`Image.lz4-dtb\` — kernel with appended DTB"
+            echo "- \`*.ko\` — modules built against this kernel; every module's"
+            echo "  vermagic was checked to match \`${release}\`"
+            echo
+            echo "Flash the modules to \`/vendor/lib/modules\` (or overlay them"
+            echo "with Magisk) **together with** this kernel. Mixing them with the"
+            echo "stock kernel, or this kernel with stock modules, fails the"
+            echo "vermagic/CRC check and the module is refused."
+            echo
+            echo "sha256:"
+            echo '```'
+            cat sha256sum.txt
+            echo '```'
+          } > "$notes"
+
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$release (droidspaces)" \
+            --notes-file "$notes" \
+            Image.lz4-dtb \
+            out-modules/*.ko \
+            sha256sum.txt \
+            clang-version.txt \
             kernel-rev.txt
