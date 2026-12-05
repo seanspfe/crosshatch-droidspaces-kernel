@@ -183,6 +183,13 @@ jobs:
           export ARCH=arm64
           export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
           export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
+          # LTO links with `gold -plugin LLVMgold.so`. gold dlopen()s that
+          # plugin by bare name, so it resolves through the dynamic loader, not
+          # through PATH. The clang prebuilt ships LLVMgold.so in lib64, which
+          # is not on the default search path; without this the link dies with
+          #   LLVMgold.so: could not load plugin library: No such file or directory
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/clang/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ls -l "$GITHUB_WORKSPACE/clang/lib64/LLVMgold.so"
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
 
       - name: Assert kernel config
