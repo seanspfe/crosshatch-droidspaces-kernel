@@ -2,6 +2,11 @@ name: build-crosshatch-droidspaces-kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub release (leave off until the artifact is verified on a device)"
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -234,9 +239,16 @@ jobs:
           # KCFLAGS steers the assembler without affecting the driver layer.
           # `modules` is required too: the techpack audio codecs are =m and must
           # be flashed alongside the kernel.
+          #
+          # Image.lz4 is built as well, even though Image.lz4-dtb is the
+          # artifact we verify: repacking a boot.img needs the dtb-less kernel
+          # for the kernel section and the DTB for the separate dtb section.
+          # LineageOS sets BOARD_KERNEL_IMAGE_NAME := Image.lz4 with
+          # BOARD_INCLUDE_DTB_IN_BOOTIMG := true, which is the same split.
+          # Image.lz4-dtb depends on Image.lz4, so asking for both is free.
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             KCFLAGS="-Xclang -target-feature -Xclang +el3" \
-            Image.lz4-dtb modules 2>&1 | tee /tmp/build.log
+            Image.lz4 Image.lz4-dtb modules 2>&1 | tee /tmp/build.log
 
       - name: Verify artifact
         run: |
@@ -261,6 +273,10 @@ jobs:
             kernel/out/Module.symvers
 
           cp "$IMG" .
+          # Repacking a boot.img needs the dtb-less kernel for the kernel
+          # section and the DTB for the separate dtb section.
+          cp kernel/out/arch/arm64/boot/Image.lz4 .
+          ls -l Image.lz4 Image.lz4-dtb
 
       # The kernel alone is not installable: /vendor/lib/modules ships 10 .ko
       # whose vermagic and CRCs must match this exact kernel. Collect ours.
@@ -290,6 +306,7 @@ jobs:
         with:
           name: Image.lz4-dtb-crosshatch
           path: |
+            Image.lz4
             Image.lz4-dtb
             out-modules/*.ko
             sha256sum.txt
@@ -300,7 +317,10 @@ jobs:
       # GitHub login, and artifact retention (90 days) is shorter than a kernel
       # is useful. Tag with the kernel release plus a run-unique suffix.
       - name: Publish release
-        if: success()
+        # Opt-in. A release is public and a phone owner may flash it, so it
+        # must not appear until the artifact has been checked on a real device.
+        # Dispatch with publish_release=true to cut one.
+        if: success() && github.event.inputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -320,7 +340,9 @@ jobs:
             echo "Clang: $(sed -n '2p' clang-version.txt)"
             echo
             echo "Artifacts:"
-            echo "- \`Image.lz4-dtb\` — kernel with appended DTB"
+            echo "- \`Image.lz4-dtb\` — kernel with appended DTB (verify this one)"
+            echo "- \`Image.lz4\` — the same kernel without the DTB, for repacking"
+            echo "  a boot.img where the DTB goes in its own section"
             echo "- \`*.ko\` — modules built against this kernel; every module's"
             echo "  vermagic was checked to match \`${release}\`"
             echo
@@ -339,6 +361,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$release (droidspaces)" \
             --notes-file "$notes" \
+            Image.lz4 \
             Image.lz4-dtb \
             out-modules/*.ko \
             sha256sum.txt \
