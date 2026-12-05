@@ -94,6 +94,15 @@ CONFIG_MACVLAN=y
 # ---- MANDATORY: turn this OFF or containers get no network ----------
 # CONFIG_ANDROID_PARANOID_NETWORK is not set
 
+# ---- appended-DTB order must match the official image ------------------
+# With this empty, arch/arm64/boot/Makefile falls back to
+# `find arch/arm64/boot/dts -name '*.dtb'`, whose order is filesystem
+# dependent and comes out as [v2, v2.1]. LineageOS ships [v2.1, v2].
+# Booting still works because the bootloader matches qcom,msm-id rather than
+# taking the first blob, but keeping the order identical means nothing
+# downstream has to depend on that.
+CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES="qcom/sdm845-v2.1 qcom/sdm845-v2"
+
 # ---- keep the WiFi driver built-in -----------------------------------
 # It is =m upstream. Building it into the image removes the whole class of
 # vermagic/CRCs problems that appear when only the kernel is replaced.

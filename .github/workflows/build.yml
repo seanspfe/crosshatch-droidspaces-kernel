@@ -8,10 +8,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pinned so the artifact is reproducible and the vermagic below stays valid.
+  KERNEL_COMMIT: df5cccf77f2a78959014d9b9206241a128691764
+  # LineageOS pins clang r416183b for crosshatch. Newer clang fails on this tree
+  # (vDSO asm, and gold LTO aborts on bpi.S "smc #0").
+  CLANG_VERSION: r416183b
+
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -35,25 +42,56 @@ jobs:
             bc bison flex libssl-dev libelf-dev lz4 ccache cpio \
             device-tree-compiler zstd libncurses-dev patch rsync
 
-      - name: Fetch kernel source
+      - name: Fetch kernel source (pinned)
         run: |
-          git clone --depth=1 -b lineage-22.2 \
-            https://github.com/LineageOS/android_kernel_google_msm-4.9.git kernel
-          git -C kernel rev-parse HEAD | tee kernel-rev.txt
+          set -euo pipefail
+          git init -q kernel
+          cd kernel
+          git remote add origin https://github.com/LineageOS/android_kernel_google_msm-4.9.git
+          git fetch -q --depth=1 origin "$KERNEL_COMMIT"
+          git checkout -q "$KERNEL_COMMIT"
+          git rev-parse HEAD | tee ../kernel-rev.txt
+          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT" || { echo "kernel commit mismatch"; exit 1; }
 
       - name: Fetch Droidspaces patches
         run: |
           git clone --depth=1 -b v6.6.0 \
             https://github.com/ravindu644/Droidspaces-OSS.git dsp
 
-      # LineageOS pins r416183b for crosshatch. Newer clang fails on this tree.
-      - name: Fetch AOSP clang r416183b
+      # googlesource's +archive endpoint truncates from GitHub runners
+      # ("tar: Unexpected EOF in archive"), so use the LineageOS GitHub mirror
+      # and keep googlesource as a fallback.
+      - name: Fetch clang r416183b
         run: |
-          curl -sSL --retry 5 -o clang.tar.gz \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz"
-          mkdir -p clang && tar xzf clang.tar.gz -C clang
-          test -x clang/bin/clang || { echo "clang missing"; exit 1; }
-          clang/bin/clang --version | head -2 | tee clang-version.txt
+          set -euo pipefail
+          mkdir -p clang
+          mirror="https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-${CLANG_VERSION}/tar.gz/refs/heads/lineage-20.0"
+          upstream="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-${CLANG_VERSION}.tar.gz"
+          # The two sources have different layouts: the GitHub mirror tarball has
+          # a top-level directory, the googlesource archive does not. Try both
+          # extraction modes for each instead of assuming which is which.
+          ok=0
+          for url in "$mirror" "$upstream"; do
+            echo "trying $url"
+            rm -rf clang clang.tar.gz && mkdir -p clang
+            curl -sSL --retry 3 --retry-delay 5 -o clang.tar.gz "$url" || continue
+            gzip -t clang.tar.gz || { echo "corrupt archive"; continue; }
+            for strip in 1 0; do
+              rm -rf clang && mkdir -p clang
+              if [ "$strip" = 1 ]; then
+                tar xzf clang.tar.gz --strip-components=1 -C clang 2>/dev/null || continue
+              else
+                tar xzf clang.tar.gz -C clang 2>/dev/null || continue
+              fi
+              if [ -x clang/bin/clang ]; then ok=1; break 2; fi
+            done
+          done
+          [ "$ok" = 1 ] || { echo "could not fetch a usable clang"; exit 1; }
+          # The build id (r416183b) lives in AndroidVersion.txt, not in
+          # `clang --version`, which only prints the LLVM revision hash.
+          cat clang/AndroidVersion.txt | tee clang-version.txt
+          grep -q "r416183b" clang-version.txt || { echo "unexpected clang build"; exit 1; }
+          clang/bin/clang --version | head -2 | tee -a clang-version.txt
 
       # CROSS_COMPILE_ARM32 is mandatory for the compat vDSO.
       - name: Fetch AOSP GCC 4.9
@@ -62,10 +100,14 @@ jobs:
           for pair in "aarch64/aarch64-linux-android-4.9:gcc64" \
                       "arm/arm-linux-androideabi-4.9:gcc32"; do
             src="${pair%%:*}"; dst="${pair##*:}"
-            curl -sSL --retry 5 -o "gcc-$dst.tar.gz" \
+            curl -sSL --retry 5 --retry-delay 5 -o "gcc-$dst.tar.gz" \
               "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/$src/+archive/refs/tags/android-12.1.0_r27.tar.gz"
+            gzip -t "gcc-$dst.tar.gz"
             mkdir -p "$dst" && tar xzf "gcc-$dst.tar.gz" -C "$dst"
+            rm -f "gcc-$dst.tar.gz"
           done
+          test -x gcc64/bin/aarch64-linux-android-gcc || { echo "gcc64 missing"; exit 1; }
+          test -x gcc32/bin/arm-linux-androideabi-gcc || { echo "gcc32 missing"; exit 1; }
 
       - name: Apply Droidspaces kernel patches
         run: |
@@ -82,8 +124,34 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel
-          cp arch/arm64/configs/b1c1_defconfig arch/arm64/configs/b1c1_defconfig.orig
-          cat ../droidspaces.fragment >> arch/arm64/configs/b1c1_defconfig
+          # Keep the backup outside the tree so it cannot show up as untracked.
+          cp arch/arm64/configs/b1c1_defconfig /tmp/b1c1_defconfig.orig
+          cat ../configs/droidspaces.fragment >> arch/arm64/configs/b1c1_defconfig
+          tail -5 arch/arm64/configs/b1c1_defconfig
+
+      # CONFIG_LOCALVERSION_AUTO=y turns HEAD into the vermagic suffix, and
+      # scripts/setlocalversion appends "-dirty" when the tree has uncommitted
+      # changes. The official kernel is "4.9.337-gdf5cccf77f2a" with no suffix,
+      # so a dirty tree would make every module in /vendor/lib/modules fail its
+      # version check at load time.
+      #
+      # Committing would NOT help: it moves HEAD, so the suffix becomes the new
+      # commit and still mismatches. The tree must stay at df5cccf77f2a with a
+      # clean status, which is what assume-unchanged gives us.
+      - name: Keep tree clean without moving HEAD
+        run: |
+          set -euo pipefail
+          cd kernel
+          changed=$(git diff --name-only)
+          echo "modified by us: $changed"
+          [ -n "$changed" ] && git update-index --assume-unchanged $changed
+          git status --porcelain | tee /tmp/dirty.txt
+          if [ -s /tmp/dirty.txt ]; then
+            echo "error: tree still reports changes; vermagic would get -dirty" >&2
+            exit 1
+          fi
+          echo "HEAD=$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
 
       - name: Build
         run: |
@@ -93,41 +161,11 @@ jobs:
           export ARCH=arm64
           export CROSS_COMPILE="$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-"
           export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-"
-          make -j$(nproc) O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
-          make -j$(nproc) O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- Image.lz4-dtb
+          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
+          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- Image.lz4-dtb
 
-      # A green build does not prove the config landed. Assert it.
       - name: Assert kernel config
-        run: |
-          set -euo pipefail
-          CFG=kernel/out/.config
-          fail=0
-          for s in PID_NS IPC_NS UTS_NS NET_NS USER_NS SYSVIPC POSIX_MQUEUE \
-                   DEVTMPFS DEVTMPFS_MOUNT CGROUP_DEVICE CGROUP_PIDS CFS_BANDWIDTH \
-                   FAIR_GROUP_SCHED MEMCG MEMCG_SWAP SECCOMP_FILTER OVERLAY_FS \
-                   TMPFS_XATTR TMPFS_POSIX_ACL NF_TABLES NF_NAT_REDIRECT \
-                   NF_NAT_MASQUERADE_IPV4 NF_NAT_MASQUERADE_IPV6 \
-                   IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN QCA_CLD_WLAN \
-                   BUILD_ARM64_APPENDED_DTB_IMAGE KERNEL_LZ4 MODVERSIONS LTO_NONE; do
-            grep -qx "CONFIG_$s=y" "$CFG" || { echo "MISSING CONFIG_$s=y"; fail=1; }
-          done
-
-          grep -qx "# CONFIG_ANDROID_PARANOID_NETWORK is not set" "$CFG" \
-            || { echo "ANDROID_PARANOID_NETWORK must be off"; fail=1; }
-
-          # LTO must be OFF: clang12's LTO backend miscompiles the bpi.S
-          # "smc #0" inline asm and gold aborts with "instruction requires: el3".
-          # LD=ld.lld is not an option -- this tree's Makefile requires gold>=1.12.
-          for s in LTO_CLANG CFI_CLANG SHADOW_CALL_STACK; do
-            if grep -qx "CONFIG_$s=y" "$CFG"; then
-              echo "CONFIG_$s must stay off (clang12+gold LTO fails on bpi.S)"; fail=1
-            else
-              echo "ok   CONFIG_$s is off"
-            fi
-          done
-
-          [ "$fail" -eq 0 ] && echo "all config assertions passed"
-          exit "$fail"
+        run: bash scripts/verify-config.sh kernel/out/.config
 
       - name: Verify artifact
         run: |
@@ -139,15 +177,15 @@ jobs:
 
           # A green build with a wrong-sized image is the failure mode this
           # guards: e.g. LTO silently coming back on, or the DTB not appended.
-          # Reference build (author's machine, LTO off): 17,874,824 bytes.
-          # The range is deliberately wide enough to absorb path/hostname
-          # differences but narrow enough to catch a real config drift.
+          # Reference build (LTO off): 17,874,824 bytes.
           SIZE=$(stat -c%s "$IMG")
           echo "artifact size: $SIZE bytes"
           if [ "$SIZE" -le 16000000 ] || [ "$SIZE" -ge 20000000 ]; then
             echo "error: unexpected size $SIZE (expected 16000000-20000000, reference 17874824)" >&2
             exit 1
           fi
+
+          python3 scripts/verify-image.py "$IMG"
 
           cp "$IMG" .
 

@@ -99,9 +99,25 @@ else
 fi
 
 echo "== image format"
-for s in BUILD_ARM64_APPENDED_DTB_IMAGE KERNEL_LZ4 MODVERSIONS LTO_CLANG CFI_CLANG; do
+for s in BUILD_ARM64_APPENDED_DTB_IMAGE KERNEL_LZ4 MODVERSIONS; do
 	require_y "$s"
 done
+
+# LTO stays OFF on this tree. clang r416183b's LTO backend re-assembles the
+# bpi.S "smc #0" inline asm without the +el3 feature and gold aborts with
+# "instruction requires: el3". LD=ld.lld is not an option either: this tree's
+# Makefile hard-requires gold >= 1.12.
+# The trade-off is that CFI_CLANG (which depends on LTO_CLANG) is off too, so
+# this image is less hardened than the stock LineageOS one. Container features
+# are unaffected.
+for s in LTO_CLANG LTO LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG SHADOW_CALL_STACK; do
+	if grep -qx "CONFIG_$s=y" "$config"; then
+		fail "CONFIG_$s=y (clang12+gold cannot link this tree with LTO)"
+	else
+		pass "CONFIG_$s is off"
+	fi
+done
+require_y LTO_NONE
 
 echo "== symbols that do not exist in 4.9 (must be absent)"
 # Written down because they are easy to copy in from a 5.x/6.x guide. Kconfig
