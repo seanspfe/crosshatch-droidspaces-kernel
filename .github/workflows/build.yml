@@ -215,17 +215,34 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/clang/lib64/LLVMgold.so"
           make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- b1c1_defconfig
 
+          # b1c1_defconfig writes .config, but the build also needs
+          # include/config/auto.conf and include/config/kernel.release, which
+          # prepare generates. olddefconfig first so no choice is left
+          # unresolved -- otherwise prepare's kconfig step prints its menu and
+          # aborts with stdin redirected, which is exactly how an earlier run
+          # ended up reading "*" as the release string.
+          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
+          make -j"$(nproc)" O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- prepare
+          ls -l out/include/config/kernel.release
+
       - name: Assert kernel config
         run: bash scripts/verify-config.sh kernel/out/.config
 
-      # kernelrelease only evaluates setlocalversion, so this is instant. It
-      # runs before the build because a wrong suffix invalidates the artifact:
-      # modules refuse to load against a kernel whose vermagic they do not match.
+      # Read the release string from the file the build already produced rather
+      # than calling `make kernelrelease`.
+      #
+      # `make kernelrelease` runs prepare, and prepare re-runs kconfig. With
+      # stdin redirected (which it is on a runner) an unresolved choice makes
+      # kconfig print its menu to stdout and abort, so `make -s ... kernelrelease`
+      # returned "*" and then "4.9.337" instead of the real string -- a failed
+      # assertion that said nothing about vermagic. The file is what Kbuild
+      # itself uses, so reading it is both cheaper and truer.
       - name: Assert vermagic
         run: |
           set -euo pipefail
-          cd kernel
-          got=$(make -s O=out kernelrelease)
+          REL=kernel/out/include/config/kernel.release
+          test -s "$REL" || { echo "$REL not produced by Configure"; exit 1; }
+          got=$(cat "$REL")
           want="4.9.337-gdf5cccf77f2a"
           echo "kernelrelease: $got"
           if [ "$got" != "$want" ]; then
