@@ -110,7 +110,7 @@ done
 # The trade-off is that CFI_CLANG (which depends on LTO_CLANG) is off too, so
 # this image is less hardened than the stock LineageOS one. Container features
 # are unaffected.
-for s in LTO_CLANG LTO LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG SHADOW_CALL_STACK; do
+for s in LTO_CLANG LTO LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG; do
 	if grep -qx "CONFIG_$s=y" "$config"; then
 		fail "CONFIG_$s=y (clang12+gold cannot link this tree with LTO)"
 	else
@@ -118,6 +118,23 @@ for s in LTO_CLANG LTO LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG SHADOW_CALL_STACK
 	fi
 done
 require_y LTO_NONE
+
+# SHADOW_CALL_STACK is a member of the "Return-oriented programming (ROP)
+# protection" choice, not a standalone bool, and b1c1_defconfig selects it.
+# A choice member cannot be deselected by writing "# ... is not set" -- the
+# choice needs a different winning member. ROP_PROTECTION_NONE is that member,
+# and it is the choice's own default, so assert on it rather than on the
+# member it replaces.
+if grep -qx 'CONFIG_ROP_PROTECTION_NONE=y' "$config"; then
+	pass "CONFIG_ROP_PROTECTION_NONE=y (ROP choice resolved to None)"
+else
+	fail "CONFIG_ROP_PROTECTION_NONE is not =y; the ROP choice would keep SHADOW_CALL_STACK"
+fi
+if grep -qx 'CONFIG_SHADOW_CALL_STACK=y' "$config"; then
+	fail "CONFIG_SHADOW_CALL_STACK=y (expected the ROP choice to be None)"
+else
+	pass "CONFIG_SHADOW_CALL_STACK is off"
+fi
 
 echo "== symbols that do not exist in 4.9 (must be absent)"
 # Written down because they are easy to copy in from a 5.x/6.x guide. Kconfig

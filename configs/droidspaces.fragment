@@ -115,4 +115,10 @@ CONFIG_QCA_CLD_WLAN=y
 # CONFIG_LTO_CLANG_THIN is not set
 CONFIG_LTO_NONE=y
 # CONFIG_CFI_CLANG is not set
+# SHADOW_CALL_STACK is a member of a choice ("Return-oriented programming
+# (ROP) protection"), not a standalone bool. b1c1_defconfig sets it =y, and a
+# choice member cannot be turned off by writing "# ... is not set" -- the
+# choice needs an explicit winning member. ROP_PROTECTION_NONE is that member
+# and is the choice's own default.
+CONFIG_ROP_PROTECTION_NONE=y
 # CONFIG_SHADOW_CALL_STACK is not set
