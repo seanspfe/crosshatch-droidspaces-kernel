@@ -61,7 +61,11 @@ CONFIG_IP_NF_FILTER=y
 CONFIG_NF_NAT=y
 CONFIG_NF_TABLES=y
 CONFIG_IP_NF_TARGET_MASQUERADE=y
-CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
+# 4.9 has no NETFILTER_XT_TARGET_MASQUERADE (that name is 5.x+).
+# NF_NAT_MASQUERADE_IPV4/IPV6 are the 4.9 equivalents and are pulled in by
+# IP_NF_TARGET_MASQUERADE / IP6_NF_TARGET_MASQUERADE below.
+CONFIG_NF_NAT_MASQUERADE_IPV4=y
+CONFIG_NF_NAT_MASQUERADE_IPV6=y
 CONFIG_NETFILTER_XT_TARGET_TCPMSS=y
 CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
 CONFIG_NF_NAT_REDIRECT=y
@@ -94,3 +98,12 @@ CONFIG_MACVLAN=y
 # It is =m upstream. Building it into the image removes the whole class of
 # vermagic/CRCs problems that appear when only the kernel is replaced.
 CONFIG_QCA_CLD_WLAN=y
+
+# clang12 + gold LTO fails on bpi.S inline asm (instruction requires: el3).
+# Disable LTO/CFI: neither affects container features.
+# CONFIG_LTO_CLANG is not set
+# CONFIG_LTO_CLANG_FULL is not set
+# CONFIG_LTO_CLANG_THIN is not set
+CONFIG_LTO_NONE=y
+# CONFIG_CFI_CLANG is not set
+# CONFIG_SHADOW_CALL_STACK is not set
