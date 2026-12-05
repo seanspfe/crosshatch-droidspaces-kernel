@@ -136,6 +136,19 @@ jobs:
           test -s "$IMG" || { echo "Image.lz4-dtb not produced"; ls -l kernel/out/arch/arm64/boot/; exit 1; }
           ls -l "$IMG"
           sha256sum "$IMG" | tee sha256sum.txt
+
+          # A green build with a wrong-sized image is the failure mode this
+          # guards: e.g. LTO silently coming back on, or the DTB not appended.
+          # Reference build (author's machine, LTO off): 17,874,824 bytes.
+          # The range is deliberately wide enough to absorb path/hostname
+          # differences but narrow enough to catch a real config drift.
+          SIZE=$(stat -c%s "$IMG")
+          echo "artifact size: $SIZE bytes"
+          if [ "$SIZE" -le 16000000 ] || [ "$SIZE" -ge 20000000 ]; then
+            echo "error: unexpected size $SIZE (expected 16000000-20000000, reference 17874824)" >&2
+            exit 1
+          fi
+
           cp "$IMG" .
 
       - uses: actions/upload-artifact@v4
