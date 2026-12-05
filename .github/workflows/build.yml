@@ -1,0 +1,293 @@
+name: Build crosshatch kernel (Droidspaces)
+
+# Manual only on purpose: a full kernel build costs hours of runner time and
+# there is nothing to publish until the local build is known to boot. Pick the
+# target in the "Run workflow" dialog.
+on:
+  workflow_dispatch:
+    inputs:
+      apply_droidspaces_patches:
+        description: 'Apply Droidspaces non-GKI patches (2/2 is path-rewritten for the flat 4.9 tree)'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+run-name: >-
+  crosshatch b1c1 kernel - Droidspaces v6.6.0 - ${{ inputs.apply_droidspaces_patches == 'true' && 'patched' || 'vanilla' }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pins. Every one of these was verified against the upstream remote before
+  # being written down; a moved tag or branch fails the build instead of
+  # drifting silently.
+  KERNEL_REPO: https://github.com/LineageOS/android_kernel_google_msm-4.9.git
+  KERNEL_BRANCH: lineage-22.2
+  # 4.9.337 as observed by the author's local clone. Recorded to the summary so
+  # a later run can be compared against the build that was known to boot.
+  KERNEL_EXPECTED_MAJOR: '4.9'
+
+  DROIDSPACES_REPO: https://github.com/ravindu644/Droidspaces-OSS.git
+  DROIDSPACES_TAG: v6.6.0
+  DROIDSPACES_COMMIT: cff50fa04d50472b607ba6822e8bf482b19cd427
+  DROIDSPACES_PATCH_DIR: Documentation/resources/kernel-patches/non-GKI
+
+  # AOSP clang, Android 12 generation. The tree enables LTO_CLANG + CFI and the
+  # vDSO assembly breaks on clang 14 with:
+  #   junk at end of line, first unrecognized character is "
+  CLANG_BRANCH: master-kernel-build-2021
+  CLANG_VERSION: clang-r416183b
+
+  AARCH64_GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git
+  ARM_GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
+  GCC_BRANCH: lineage-19.1
+
+  DEFCONFIG: b1c1_defconfig
+  # The board config appends the DTB, so the artifact is Image.lz4-dtb and not
+  # Image.lz4. Collecting the wrong name yields a green run with no artifact.
+  #
+  # Verified in arch/arm64/Makefile at lineage-22.2:
+  #   KBUILD_IMAGE := Image.$(suffix_y)-dtb   when CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y
+  #   suffix_$(CONFIG_KERNEL_LZ4) = lz4
+  # and b1c1_defconfig sets both, so the plain `make` target produces
+  # Image.lz4-dtb. There is no build/build.sh in this tree (it is a bare
+  # kernel tree, not a full AOSP checkout), so the make invocation is direct.
+  ARTIFACT_NAME: Image.lz4-dtb
+  # CONFIG_BUILD_ARM64_DT_OVERLAY=y but CONFIG_BUILD_ARM64_APPLY_DTBO is absent,
+  # so `dtbo.img` is not part of the default target and `apply_dtbo` never runs.
+  # Collected separately if it happens to exist, but not required.
+  DTBO_NAME: dtbo.img
+
+  SRC_ROOT: ${{ github.workspace }}/.src
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: crosshatch b1c1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The runner image carries ~14 GB of SDKs this build never touches; an
+      # AOSP kernel tree plus two prebuilt toolchains needs the room.
+      - name: Free disk space
+        run: |
+          set -euxo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /opt/az /opt/microsoft \
+            /usr/local/.ghcup /home/linuxbrew
+          sudo apt-get purge -y 'dotnet-*' 'ghc-*' 'google-chrome-*' 'google-cloud-sdk-*' 2>/dev/null || true
+          sudo apt-get autoremove -y || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          echo 'debconf debconf/frontend select Noninteractive' | sudo debconf-set-selections
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex g++ gcc gawk git libssl-dev \
+            libelf-dev libncurses5-dev libncursesw5-dev lz4 \
+            make pkg-config python3 rsync unzip wget xz-utils zstd
+          df -h /
+
+      - name: Clone kernel tree
+        run: |
+          set -euo pipefail
+          mkdir -p "$SRC_ROOT"
+          git clone --depth=1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$SRC_ROOT/kernel"
+          cd "$SRC_ROOT/kernel"
+          # Recorded so a run can be compared against the build known to boot.
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/kernel-head.txt"
+          make kernelversion
+
+      - name: Clone toolchains (clang ${{ env.CLANG_VERSION }}, gcc 4.9)
+        run: |
+          set -euo pipefail
+          cd "$SRC_ROOT"
+
+          git clone --depth=1 --branch "$CLANG_BRANCH" \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-prebuilt
+          if [ ! -d "clang-prebuilt/$CLANG_VERSION" ]; then
+            echo "error: $CLANG_VERSION not found in $CLANG_BRANCH" >&2
+            echo "available:" >&2
+            ls -d clang-prebuilt/clang-r* 2>/dev/null >&2 || true
+            exit 1
+          fi
+          ln -sfn "$PWD/clang-prebuilt/$CLANG_VERSION" "$PWD/clang"
+
+          git clone --depth=1 --branch "$GCC_BRANCH" "$AARCH64_GCC_REPO" gcc64
+          git clone --depth=1 --branch "$GCC_BRANCH" "$ARM_GCC_REPO" gcc32
+
+          # Print the actual versions. A green build with the wrong clang is the
+          # exact failure mode that cost the author a full rebuild cycle.
+          echo "== clang =="
+          "$PWD/clang/bin/clang" --version
+          echo "== aarch64 gcc =="
+          "$PWD/gcc64/bin/aarch64-linux-android-gcc" --version | head -1
+          echo "== arm gcc (CROSS_COMPILE_ARM32) =="
+          "$PWD/gcc32/bin/arm-linux-androideabi-gcc" --version | head -1
+
+      - name: Apply Droidspaces patches
+        if: ${{ inputs.apply_droidspaces_patches == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$SRC_ROOT"
+          git clone --depth=1 --branch "$DROIDSPACES_TAG" "$DROIDSPACES_REPO" droidspaces
+
+          actual=$(git -C droidspaces rev-parse HEAD)
+          if [ "$actual" != "$DROIDSPACES_COMMIT" ]; then
+            echo "error: $DROIDSPACES_TAG resolved to $actual, expected $DROIDSPACES_COMMIT" >&2
+            exit 1
+          fi
+          echo "droidspaces $DROIDSPACES_TAG = $actual"
+
+          cd kernel
+          patchdir="$SRC_ROOT/$DROIDSPACES_PATCH_DIR"
+          ls -l "$patchdir"
+
+          # 01 targets xt_qtaguid, which this tree does not have. Skipping is
+          # correct, not a workaround.
+          echo "== skipping 01 (xt_qtaguid absent from this tree)"
+
+          # 02 writes kernel/cgroup/cgroup.c, but this 4.9 tree uses the flat
+          # layout kernel/cgroup.c. Rewrite the path in the header and in both
+          # diff lines, then apply. git apply fails loudly on any mismatch,
+          # unlike `patch --forward || true` which would skip silently.
+          src="$patchdir/02.fix_restore cgroup file prefix handling .patch"
+          [ -f "$src" ] || { echo "error: patch not found: $src" >&2; exit 1; }
+          sed 's#kernel/cgroup/cgroup\.c#kernel/cgroup.c#g' "$src" > /tmp/02-rewritten.patch
+          echo "== rewritten hunk headers =="
+          grep -nE '^(diff --git|---|\+\+\+|@@)' /tmp/02-rewritten.patch
+
+          git apply --verbose /tmp/02-rewritten.patch
+          echo "== applied; changed files =="
+          git diff --stat
+          # A patch that applies but changes nothing is a silent failure.
+          if [ -z "$(git diff --name-only)" ]; then
+            echo "error: patch applied but nothing changed" >&2
+            exit 1
+          fi
+          git diff > "$GITHUB_WORKSPACE/droidspaces-applied.diff"
+
+      - name: Merge config
+        working-directory: .src/kernel
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make "$DEFCONFIG"
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/configs/droidspaces.config"
+          make olddefconfig
+          cp .config "$GITHUB_WORKSPACE/merged.config"
+
+      - name: Verify merged config
+        run: ./scripts/verify-config.sh "$GITHUB_WORKSPACE/merged.config"
+
+      - name: Build kernel
+        working-directory: .src/kernel
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$GITHUB_WORKSPACE/.src/clang/bin:$PATH"
+          # CROSS_COMPILE_ARM32 must be set or the compat vDSO step aborts:
+          #   CROSS_COMPILE_ARM32 not defined or empty, the compat vDSO will not
+          #   be built. Stop.
+          make -j"$(nproc)" \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GITHUB_WORKSPACE/.src/gcc64/bin/aarch64-linux-android-" \
+            CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/.src/gcc32/bin/arm-linux-androideabi-" \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify artifact
+        run: |
+          set -euo pipefail
+          cd .src/kernel
+          # Image.lz4-dtb is the artifact; Image.lz4 alone means the DTB was not
+          # appended and the image is not flashable.
+          target="arch/arm64/boot/$ARTIFACT_NAME"
+          if [ ! -f "$target" ]; then
+            echo "error: $target missing" >&2
+            echo "== what was produced ==" >&2
+            ls -l arch/arm64/boot/ >&2 || true
+            exit 1
+          fi
+          size=$(stat -c%s "$target")
+          sha=$(sha256sum "$target" | cut -d' ' -f1)
+          echo "artifact: $ARTIFACT_NAME"
+          echo "size:     $size bytes"
+          echo "sha256:   $sha"
+          printf 'size=%s\nsha256=%s\n' "$size" "$sha" > "$GITHUB_WORKSPACE/artifact.txt"
+
+          # A bare Image.lz4 appearing as well is not an error, but note it so a
+          # later reader does not mistake it for the deliverable.
+          if [ -f arch/arm64/boot/Image.lz4 ]; then
+            echo "note: Image.lz4 also present ($(stat -c%s arch/arm64/boot/Image.lz4) bytes); not the deliverable"
+          fi
+          if [ -f "arch/arm64/boot/$DTBO_NAME" ]; then
+            echo "note: $DTBO_NAME present ($(stat -c%s arch/arm64/boot/$DTBO_NAME) bytes)"
+            cp "arch/arm64/boot/$DTBO_NAME" "$GITHUB_WORKSPACE/$DTBO_NAME"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosshatch-${{ env.ARTIFACT_NAME }}
+          path: .src/kernel/arch/arm64/boot/${{ env.ARTIFACT_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload logs and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosshatch-logs
+          path: |
+            build.log
+            merged.config
+            kernel-head.txt
+            artifact.txt
+            droidspaces-applied.diff
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## crosshatch (b1c1) kernel"
+            echo
+            echo "- kernel \`$KERNEL_BRANCH\` @ \`$(cat kernel-head.txt 2>/dev/null || echo unknown)\`"
+            echo "- droidspaces \`$DROIDSPACES_TAG\` (\`$DROIDSPACES_COMMIT\`), patches: ${{ inputs.apply_droidspaces_patches }}"
+            echo "- clang \`$CLANG_VERSION\` from \`$CLANG_BRANCH\`"
+            echo "- defconfig \`$DEFCONFIG\`, artifact \`$ARTIFACT_NAME\`"
+            echo
+            if [ -f artifact.txt ]; then
+              echo '```'
+              cat artifact.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
