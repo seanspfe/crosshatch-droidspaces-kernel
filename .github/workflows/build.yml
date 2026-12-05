@@ -337,18 +337,29 @@ jobs:
             kernel/out/include/config/kernel.release \
             kernel/out/Module.symvers
 
-          # Size sanity last, and wide. There is no reference for this
-          # configuration: 17,874,824 was measured with LTO and CFI OFF, and
-          # CFI adds a check at every indirect call, so the LTO+CFI image is
-          # legitimately much larger (24,007,484 in run 47554729969, +34%).
-          # A tight band around the LTO-off number would reject every correct
-          # build. This band only catches gross corruption (truncated image, or
-          # the DTB missing entirely, which is ~0.8 MB).
+          # Size sanity last, and against the official LTO+CFI kernel rather
+          # than the LTO-off build. Measured from the device owner's boot.img:
+          #   official kernel section (kernel + appended DTB): 20,293,282
+          #   of which DTB:                                       823,504
+          #   so official Image.lz4 (kernel only):             19,469,778
+          # The LTO-off build was 17,874,824, which is NOT a valid reference
+          # for this configuration: LTO+CFI is 14% larger than LTO-off on this
+          # tree, so a band around the LTO-off number rejects correct builds.
+          #
+          # Band is +/-8% of the official figure. The observed 24,007,484 is
+          # 18% above it and is genuinely suspicious -- the DTB breakdown
+          # printed above says whether the difference is in the kernel or the
+          # appended DTB.
           SIZE=$(stat -c%s "$IMG")
+          OFFICIAL=20293282
+          LOW=18500000
+          HIGH=22000000
           echo "artifact size: $SIZE bytes"
-          echo "  (LTO off reference: 17,874,824; LTO+CFI observed: 24,007,484)"
-          if [ "$SIZE" -le 15000000 ] || [ "$SIZE" -ge 32000000 ]; then
-            echo "error: implausible size $SIZE; expected 15-32 MB" >&2
+          echo "  official LTO+CFI Image.lz4-dtb: $OFFICIAL"
+          echo "  accepted range: $LOW..$HIGH"
+          if [ "$SIZE" -lt "$LOW" ] || [ "$SIZE" -gt "$HIGH" ]; then
+            echo "error: size $SIZE outside $LOW..$HIGH (official $OFFICIAL)" >&2
+            echo "  compare the DTB sizes printed above against official 823,504" >&2
             exit 1
           fi
 

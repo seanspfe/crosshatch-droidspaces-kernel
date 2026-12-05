@@ -37,6 +37,7 @@ def check_dtb_order(raw):
         sys.exit("FAIL: no appended DTB found in the image")
 
     order = []
+    sizes = []
     off = start
     while off < len(raw) - 4:
         if raw[off:off + 4] != FDT_MAGIC:
@@ -52,9 +53,12 @@ def check_dtb_order(raw):
             order.append("v2")
         else:
             order.append("unknown")
+        sizes.append(total)
         off += total
 
     print(f"appended DTB order: {order}")
+    print(f"  DTB sizes: {sizes}  total={sum(sizes)}")
+    print(f"  kernel part: {start} bytes  (image total {len(raw)})")
     if order != EXPECTED_ORDER:
         sys.exit(f"FAIL: DTB order {order}, expected {EXPECTED_ORDER}")
     print("  ok   DTB order matches the official image")
