@@ -53,11 +53,35 @@ jobs:
 
       - name: Add swap
         run: |
-          sudo fallocate -l 8G /mnt/swapfile
+          set -euo pipefail
+          # The LTO link reserves ~15.5 GB of address space (measured locally:
+          # total-vm 16.3 GB, anon-rss 7.25 GB) and gold is single-threaded, so
+          # it competes with whatever -j$(nproc) clang processes are still
+          # running. 8 GB was enough on run 47554729969, but the same
+          # configuration died to the OOM killer locally with 8 GB.
+          #
+          # Size it from actual free space rather than assuming: a swapfile
+          # that cannot be allocated fails the step, which is worse than
+          # having less swap.
+          free_gb=$(df --output=avail -BG /mnt | tail -1 | tr -dc '0-9')
+          echo "free on /mnt: ${free_gb}G"
+          want=16
+          # Leave 4G for the build tree, the image and the toolchain.
+          max=$((free_gb - 4))
+          if [ "$max" -lt 4 ]; then
+            echo "error: only ${free_gb}G free on /mnt; cannot add useful swap" >&2
+            df -h /mnt >&2
+            exit 1
+          fi
+          size=$want
+          [ "$max" -lt "$want" ] && size=$max
+          echo "adding ${size}G swap"
+          sudo fallocate -l "${size}G" /mnt/swapfile
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
           free -h
+          df -h /mnt
 
       - name: Install deps
         run: |
@@ -240,7 +264,22 @@ jobs:
           ls -l out/include/config/kernel.release
 
       - name: Assert kernel config
-        run: bash scripts/verify-config.sh kernel/out/.config
+        run: |
+          bash scripts/verify-config.sh kernel/out/.config
+
+          # struct module has nine conditional members (include/linux/module.h).
+          # Any of them flipping changes sizeof(struct module), which changes
+          # module_layout's CRC and makes every .ko in /vendor refuse to load.
+          # Print them so a CRC mismatch can be attributed without guessing:
+          # the build only asserts the CRC, not what produced it.
+          echo "== struct module inputs"
+          for s in MODULES_TREE_LOOKUP LIVEPATCH CFI_CLANG CFI_CLANG_SHADOW SYSFS \
+                   UNUSED_SYMBOLS MODULE_SIG MODULE_SIG_ALL GENERIC_BUG KALLSYMS \
+                   KALLSYMS_ALL MODVERSIONS MODULE_UNLOAD SMP PREEMPT LTO_CLANG \
+                   SHADOW_CALL_STACK; do
+            printf '  %-24s %s\n' "$s" \
+              "$(grep -E "^(CONFIG_$s=|# CONFIG_$s is not set)" kernel/out/.config | head -1 || echo '(absent)')"
+          done
 
       # Read the release string from the file the build already produced rather
       # than calling `make kernelrelease`.
@@ -328,6 +367,19 @@ jobs:
           ls -l "$IMG"
           sha256sum "$IMG" | tee sha256sum.txt
 
+          # Copy the diagnostics out BEFORE any gate can exit. A failed
+          # assertion is exactly when .config and Module.symvers are needed,
+          # and a step that exits first leaves the artifact upload with
+          # nothing to upload.
+          cp "$IMG" .
+          cp kernel/out/.config .
+          cp kernel/out/Module.symvers .
+          cp kernel/out/include/config/kernel.release .
+          # Repacking a boot.img needs the dtb-less kernel for the kernel
+          # section and the DTB for the separate dtb section.
+          cp kernel/out/arch/arm64/boot/Image.lz4 . 2>/dev/null || echo "note: Image.lz4 not present"
+          ls -l Image.lz4 Image.lz4-dtb 2>/dev/null || true
+
           # The semantic checks run FIRST. They are the ones that decide whether
           # the artifact can be installed, and a size sanity check placed before
           # them would hide their output -- which is exactly what happened in
@@ -357,17 +409,26 @@ jobs:
           echo "artifact size: $SIZE bytes"
           echo "  official LTO+CFI Image.lz4-dtb: $OFFICIAL"
           echo "  accepted range: $LOW..$HIGH"
+
+          # The uncompressed vmlinux is the honest measure of code size: LZ4
+          # ratio varies with content, so an image-size difference can be
+          # compression rather than code. Official crosshatch vmlinux is
+          # 51,159,064 bytes. A much larger vmlinux means extra code (a config
+          # we enable that stock does not); a similar vmlinux with a larger
+          # image means compression, which is not a correctness problem.
+          VMLINUX=kernel/out/vmlinux
+          if [ -f "$VMLINUX" ]; then
+            V=$(stat -c%s "$VMLINUX")
+            python3 -c "print(f'vmlinux: $V bytes (official 51159064, {$V/51159064:.3f}x)')"
+          else
+            echo "vmlinux: not present"
+          fi
+
           if [ "$SIZE" -lt "$LOW" ] || [ "$SIZE" -gt "$HIGH" ]; then
             echo "error: size $SIZE outside $LOW..$HIGH (official $OFFICIAL)" >&2
             echo "  compare the DTB sizes printed above against official 823,504" >&2
             exit 1
           fi
-
-          cp "$IMG" .
-          # Repacking a boot.img needs the dtb-less kernel for the kernel
-          # section and the DTB for the separate dtb section.
-          cp kernel/out/arch/arm64/boot/Image.lz4 .
-          ls -l Image.lz4 Image.lz4-dtb
 
       # The kernel alone is not installable: /vendor/lib/modules ships 10 .ko
       # whose vermagic and CRCs must match this exact kernel. Collect ours.
@@ -393,16 +454,25 @@ jobs:
           test "$fail" -eq 0 || exit 1
           echo "all modules match the kernel release"
 
+      # Runs even when a gate above failed. When Verify artifact exits on a CRC
+      # or size failure, the .config, Module.symvers and image are exactly what
+      # is needed to work out why -- and that is when an ordinary upload step
+      # would be skipped.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: Image.lz4-dtb-crosshatch
           path: |
             Image.lz4
             Image.lz4-dtb
+            .config
+            Module.symvers
+            kernel.release
             out-modules/*.ko
             sha256sum.txt
             clang-version.txt
             kernel-rev.txt
+          if-no-files-found: warn
 
       # A release is the only place a phone owner can pick this up without a
       # GitHub login, and artifact retention (90 days) is shorter than a kernel
