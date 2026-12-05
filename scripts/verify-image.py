@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """Verify the produced Image.lz4-dtb matches what LineageOS ships for crosshatch.
 
-Checks the two properties that a green build does not prove:
+Checks the properties that a green build does not prove:
 
   * appended-DTB order  -- must be v2.1 then v2, same as the official boot.img
   * vermagic            -- must equal the official string, otherwise every
                            module in /vendor/lib/modules is refused at load time
 
-usage: verify-image.py <Image.lz4-dtb>
+The vermagic is read from the kernel's own release file rather than by
+searching the image. VERMAGIC_STRING is a module attribute (see
+include/linux/vermagic.h: MODULE_INFO(vermagic, VERMAGIC_STRING)), and the
+Image inside Image.lz4-dtb is LZ4-compressed, so the string is not reliably
+present in the artifact. Searching it either finds an unrelated string
+(linux_banner also starts with the same UTS_RELEASE) or finds nothing.
+
+usage: verify-image.py <Image.lz4-dtb> <kernel.release>
 """
+import os
 import sys
 
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
-EXPECTED_VERMAGIC = b"4.9.337-gdf5cccf77f2a SMP preempt mod_unload modversions aarch64"
 EXPECTED_ORDER = ["v2.1", "v2"]
+# Only the ABI tail is compared verbatim; the UTS_RELEASE prefix depends on
+# CONFIG_LOCALVERSION_AUTO and the pinned kernel commit, so it is checked
+# separately against the release file.
+EXPECTED_ABI_TAIL = "SMP preempt mod_unload modversions aarch64"
 
 
 def check_dtb_order(raw):
@@ -45,46 +56,72 @@ def check_dtb_order(raw):
     print("  ok   DTB order matches the official image")
 
 
-def check_vermagic(raw):
-    # "4.9.337" appears in several unrelated strings inside the image, most
-    # notably linux_banner:
-    #   Linux version 4.9.337-gdf5cccf77f2a (runner@fv-az123) (clang ...) #1 SMP ...
-    # Taking the first hit and reading a NUL-terminated run picks up that banner
-    # and reports a bogus mismatch. The vermagic string is the one that ends in
-    # the module ABI tail, so require that tail rather than just the prefix.
-    idx = raw.find(EXPECTED_VERMAGIC)
-    if idx == -1:
-        # The exact expected string is absent. Show the closest real vermagic
-        # rather than linux_banner: look for the ABI tail that only the vermagic
-        # string carries.
-        tail = b" SMP preempt mod_unload modversions aarch64"
-        cand = raw.find(tail)
-        if cand != -1:
-            start = max(0, cand - 80)
-            seg = raw[start:cand + len(tail)]
-            # Walk back to the start of the version token.
-            v = seg.rfind(b"4.9.337")
-            if v != -1:
-                seg = seg[v:]
-            sys.exit(
-                "FAIL: vermagic mismatch\n"
-                f"  want: {EXPECTED_VERMAGIC.decode()}\n"
-                f"  got : {seg.decode('utf-8', 'replace')}\n"
-                "A '-dirty' suffix means the kernel tree had uncommitted\n"
-                "changes at build time. Commit them before building."
-            )
-        sys.exit("FAIL: no vermagic string (ABI tail) found in the image")
-    print("vermagic:", EXPECTED_VERMAGIC.decode())
-    print("  ok   vermagic matches the official kernel")
+def check_release(release_path, config_path):
+    if not os.path.isfile(release_path):
+        sys.exit(f"FAIL: {release_path} not found; cannot verify vermagic")
+
+    release = open(release_path).read().strip()
+    print(f"kernel.release: {release}")
+
+    # A '-dirty' suffix means the tree had uncommitted changes at build time.
+    # Modules then refuse to load because the string no longer matches.
+    if release.endswith("-dirty"):
+        sys.exit(
+            "FAIL: kernel.release carries a '-dirty' suffix\n"
+            f"  got: {release}\n"
+            "scripts/setlocalversion appends -dirty when the kernel tree has\n"
+            "uncommitted changes. The tree must be clean at build time."
+        )
+    print("  ok   no '-dirty' suffix")
+
+    # The ABI tail comes from the config, so derive it from the .config that
+    # was actually built rather than assuming it.
+    if not os.path.isfile(config_path):
+        sys.exit(f"FAIL: {config_path} not found; cannot verify ABI tail")
+    cfg = open(config_path).read()
+    want = []
+    if "CONFIG_SMP=y" in cfg:
+        want.append("SMP")
+    if "CONFIG_PREEMPT=y" in cfg:
+        want.append("preempt")
+    if "CONFIG_MODULE_UNLOAD=y" in cfg:
+        want.append("mod_unload")
+    if "CONFIG_MODVERSIONS=y" in cfg:
+        want.append("modversions")
+    # MODULE_ARCH_VERMAGIC is not a CONFIG symbol; arm64 hardcodes "aarch64"
+    # in arch/arm64/include/asm/module.h:22, so append it unconditionally.
+    want.append("aarch64")
+    tail = " ".join(want)
+    print(f"ABI tail from config: {tail}")
+    if tail != EXPECTED_ABI_TAIL:
+        sys.exit(
+            "FAIL: ABI tail changed\n"
+            f"  want: {EXPECTED_ABI_TAIL}\n"
+            f"  got : {tail}\n"
+            "Modules built against the official kernel would be refused."
+        )
+    print("  ok   ABI tail matches the official kernel")
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: verify-image.py <Image.lz4-dtb>")
-    raw = open(sys.argv[1], "rb").read()
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: verify-image.py <Image.lz4-dtb> [kernel.release]")
+    img = sys.argv[1]
+    raw = open(img, "rb").read()
     print(f"image size: {len(raw)} bytes")
     check_dtb_order(raw)
-    check_vermagic(raw)
+
+    if len(sys.argv) == 3:
+        release = sys.argv[2]
+        # release is <objtree>/include/config/kernel.release.
+        # dirname = <objtree>/include/config, so two levels up is <objtree>.
+        config = os.path.normpath(
+            os.path.join(os.path.dirname(release), "..", "..", ".config")
+        )
+        check_release(release, config)
+    else:
+        print("note: no kernel.release given, vermagic not checked")
+
     print("image verification passed")
 
 

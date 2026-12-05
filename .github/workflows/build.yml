@@ -203,7 +203,7 @@ jobs:
             exit 1
           fi
 
-          python3 scripts/verify-image.py "$IMG"
+          python3 scripts/verify-image.py "$IMG" kernel/out/include/config/kernel.release
 
           cp "$IMG" .
 
