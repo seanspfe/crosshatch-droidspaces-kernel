@@ -87,6 +87,14 @@ jobs:
             done
           done
           [ "$ok" = 1 ] || { echo "could not fetch a usable clang"; exit 1; }
+          # The LTO link needs this plugin (see the Build step). A layout change
+          # would otherwise surface an hour into the build; fail here instead.
+          test -f clang/lib64/LLVMgold.so || {
+            echo "LLVMgold.so not at clang/lib64 after extraction" >&2
+            find clang -maxdepth 2 -name 'LLVMgold.so' >&2
+            exit 1
+          }
+          echo "LLVMgold: $(ls -l clang/lib64/LLVMgold.so)"
           # The build id (r416183b) lives in AndroidVersion.txt, not in
           # `clang --version`, which only prints the LLVM revision hash.
           cat clang/AndroidVersion.txt | tee clang-version.txt
