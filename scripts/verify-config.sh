@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Assert the merged .config really carries what this kernel is supposed to have.
+# Assert the merged .config really carries what a Droidspaces container kernel
+# needs on this tree.
 #
-# A seed config can be silently pruned by olddefconfig (a symbol that no longer
-# exists, a dependency that is not met), and the build would still succeed with
-# a kernel that boots but cannot run containers. Every requirement is checked
-# here instead of being trusted.
+# olddefconfig silently drops symbols that do not exist or whose dependencies
+# are unmet, and the build still succeeds with a kernel that boots but cannot
+# run containers. Every requirement is checked here instead of being trusted.
 #
 # usage: verify-config.sh <path-to-.config>
 #
@@ -19,64 +19,99 @@ checks=0
 pass() { checks=$((checks + 1)); printf '  ok   %s\n' "$1"; }
 fail() { checks=$((checks + 1)); failures=$((failures + 1)); printf '  FAIL %s\n' "$1"; }
 
-echo "== container support (namespaces, cgroups, seccomp, fs)"
-for sym in \
-	CONFIG_PID_NS CONFIG_IPC_NS CONFIG_UTS_NS CONFIG_NET_NS CONFIG_USER_NS \
-	CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE \
-	CONFIG_DEVTMPFS CONFIG_DEVTMPFS_MOUNT \
-	CONFIG_CGROUP_DEVICE CONFIG_CGROUP_PIDS CONFIG_CFS_BANDWIDTH \
-	CONFIG_FAIR_GROUP_SCHED CONFIG_MEMCG CONFIG_MEMCG_SWAP \
-	CONFIG_SECCOMP_FILTER \
-	CONFIG_OVERLAY_FS CONFIG_TMPFS_XATTR CONFIG_TMPFS_POSIX_ACL \
-	CONFIG_NF_TABLES CONFIG_NF_NAT_REDIRECT CONFIG_IP6_NF_NAT \
-	CONFIG_IP6_NF_TARGET_MASQUERADE CONFIG_MACVLAN
+require_y() {
+	if grep -qx "CONFIG_$1=y" "$config"; then
+		pass "CONFIG_$1=y"
+	else
+		fail "CONFIG_$1 is not =y"
+	fi
+}
+
+echo "== IPC"
+for s in SYSCTL SYSVIPC POSIX_MQUEUE; do require_y "$s"; done
+
+echo "== namespaces (fatal if missing)"
+for s in NAMESPACES PID_NS UTS_NS IPC_NS NET_NS USER_NS; do require_y "$s"; done
+
+echo "== seccomp"
+for s in SECCOMP SECCOMP_FILTER; do require_y "$s"; done
+
+echo "== cgroups"
+for s in CGROUPS CGROUP_DEVICE CGROUP_SCHED FAIR_GROUP_SCHED CGROUP_FREEZER \
+         CGROUP_NET_PRIO MEMCG MEMCG_SWAP CFS_BANDWIDTH CGROUP_PIDS CGROUP_CPUACCT
 do
-	if grep -qx "${sym}=y" "$config"; then pass "$sym=y"; else fail "$sym is not =y"; fi
+	require_y "$s"
 done
 
-# ANDROID_PARANOID_NETWORK defaults to y. It must be explicitly off, not merely
-# absent, otherwise containers come up with no network at all.
+echo "== device / filesystems"
+for s in DEVTMPFS DEVTMPFS_MOUNT OVERLAY_FS TMPFS_POSIX_ACL TMPFS_XATTR \
+         BLK_DEV_LOOP EXT4_FS FUSE_FS TUN
+do
+	require_y "$s"
+done
+
+echo "== firmware loading"
+for s in FW_LOADER FW_LOADER_USER_HELPER; do require_y "$s"; done
+
+echo "== network isolation (NAT / none modes)"
+for s in VETH BRIDGE NETFILTER BRIDGE_NETFILTER NETFILTER_ADVANCED NF_CONNTRACK \
+         IP_NF_IPTABLES IP_NF_FILTER NF_NAT NF_TABLES IP_NF_TARGET_MASQUERADE \
+         NETFILTER_XT_TARGET_TCPMSS NETFILTER_XT_MATCH_ADDRTYPE NF_NAT_REDIRECT \
+         IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES
+do
+	require_y "$s"
+done
+
+echo "== legacy IPv4 NAT (4.9 still uses these)"
+for s in NF_CONNTRACK_IPV4 NF_NAT_IPV4 IP_NF_NAT; do require_y "$s"; done
+
+echo "== IPv6 and NAT66"
+for s in IPV6 IPV6_MULTIPLE_TABLES IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_MANGLE \
+         IP6_NF_NAT IP6_NF_TARGET_MASQUERADE NF_CONNTRACK_IPV6 NF_NAT_IPV6
+do
+	require_y "$s"
+done
+
+echo "== macvlan"
+require_y MACVLAN
+
+echo "== WiFi built in, not modular"
+# CONFIG_MODVERSIONS=y means a stale /vendor/lib/modules/wlan.ko would fail its
+# CRC check against this kernel. Building the driver in avoids loading it.
+if grep -qx 'CONFIG_QCA_CLD_WLAN=y' "$config"; then
+	pass "CONFIG_QCA_CLD_WLAN=y"
+elif grep -qx 'CONFIG_QCA_CLD_WLAN=m' "$config"; then
+	fail "CONFIG_QCA_CLD_WLAN=m (stale wlan.ko would fail the MODVERSIONS CRC check)"
+else
+	fail "CONFIG_QCA_CLD_WLAN missing from .config"
+fi
+
 echo "== ANDROID_PARANOID_NETWORK must be explicitly disabled"
+# It is `default y` in net/Kconfig and absent from b1c1_defconfig, so leaving it
+# out of the fragment does not turn it off. All three outcomes are distinct:
+# a stale =y, the line vanishing entirely, and the correct explicit disable.
 if grep -qx '# CONFIG_ANDROID_PARANOID_NETWORK is not set' "$config"; then
 	pass "CONFIG_ANDROID_PARANOID_NETWORK is not set"
 elif grep -qx 'CONFIG_ANDROID_PARANOID_NETWORK=y' "$config"; then
 	fail "CONFIG_ANDROID_PARANOID_NETWORK=y (containers would have no network)"
 else
-	fail "CONFIG_ANDROID_PARANOID_NETWORK missing entirely from .config (must appear as an explicit 'is not set' line)"
+	fail "CONFIG_ANDROID_PARANOID_NETWORK missing entirely (must appear as an explicit 'is not set' line)"
 fi
 
-# WiFi must be built in, not a module: CONFIG_MODVERSIONS=y means the stock
-# /vendor/lib/modules/wlan.ko would fail its CRC check against a new kernel.
-echo "== QCA_CLD_WLAN built in, not modular"
-if grep -qx 'CONFIG_QCA_CLD_WLAN=y' "$config"; then
-	pass "CONFIG_QCA_CLD_WLAN=y"
-elif grep -qx 'CONFIG_QCA_CLD_WLAN=m' "$config"; then
-	fail "CONFIG_QCA_CLD_WLAN=m (stale wlan.ko would fail MODVERSIONS CRC check)"
-else
-	fail "CONFIG_QCA_CLD_WLAN missing from .config"
-fi
-
-# Image format: the tree appends the DTB to the compressed image, and the
-# LineageOS board config names the artifact Image.lz4-dtb.
 echo "== image format"
-for sym in CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE CONFIG_KERNEL_LZ4 CONFIG_MODVERSIONS; do
-	if grep -qx "${sym}=y" "$config"; then pass "$sym=y"; else fail "$sym is not =y"; fi
+for s in BUILD_ARM64_APPENDED_DTB_IMAGE KERNEL_LZ4 MODVERSIONS LTO_CLANG CFI_CLANG; do
+	require_y "$s"
 done
 
-# LTO + CFI are what make this tree sensitive to the exact clang revision.
-echo "== LTO / CFI (why clang must be r416183b)"
-for sym in CONFIG_LTO_CLANG CONFIG_CFI_CLANG; do
-	if grep -qx "${sym}=y" "$config"; then pass "$sym=y"; else fail "$sym is not =y"; fi
-done
-
-# These two do not exist in 4.9. If either somehow appears, the fragment was
-# taken from a newer kernel and something is wrong upstream.
-echo "== symbols that must NOT be present (4.9 has no such options)"
-for sym in CONFIG_NF_CONNTRACK_NETLINK CONFIG_FW_LOADER_COMPRESS; do
-	if grep -q "$sym" "$config"; then
-		fail "$sym present in .config but does not exist in 4.9"
+echo "== symbols that do not exist in 4.9 (must be absent)"
+# Written down because they are easy to copy in from a 5.x/6.x guide. Kconfig
+# drops them with a warning rather than failing, so a silent drop would leave a
+# fragment that looks right but configures nothing.
+for s in NETFILTER_XT_TARGET_MASQUERADE NF_CONNTRACK_NETLINK FW_LOADER_COMPRESS; do
+	if grep -q "CONFIG_$s" "$config"; then
+		fail "CONFIG_$s present in .config but does not exist in this 4.9 tree"
 	else
-		pass "$sym absent (correct for 4.9)"
+		pass "CONFIG_$s absent (correct for 4.9)"
 	fi
 done
 

@@ -46,9 +46,12 @@ env:
   CLANG_BRANCH: master-kernel-build-2021
   CLANG_VERSION: clang-r416183b
 
-  AARCH64_GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git
-  ARM_GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
-  GCC_BRANCH: lineage-19.1
+  # gcc 4.9 prebuilts come from AOSP, not the LineageOS mirror: the LineageOS
+  # mirrors carry only branches (no android-12.1.0_r27 tag at all), while AOSP
+  # has the tag. Verified with git ls-remote before writing this down.
+  AARCH64_GCC_REPO: https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9
+  ARM_GCC_REPO: https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9
+  GCC_TAG: android-12.1.0_r27
 
   DEFCONFIG: b1c1_defconfig
   # The board config appends the DTB, so the artifact is Image.lz4-dtb and not
@@ -96,9 +99,23 @@ jobs:
           sudo apt-get autoremove -y || true
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
+          # Drop any pre-existing swap; the swap step below creates a known one.
           sudo swapoff -a || true
           sudo rm -f /mnt/swapfile /swapfile || true
           df -h /
+
+      # LTO linking is the peak-memory step. The author's 8 GB machine OOMs
+      # without swap even after a clean run, so swap is created unconditionally
+      # rather than assumed unnecessary on a 16 GB runner.
+      - name: Add swap
+        run: |
+          set -euxo pipefail
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          swapon --show
 
       - name: Install build dependencies
         run: |
@@ -136,8 +153,8 @@ jobs:
           fi
           ln -sfn "$PWD/clang-prebuilt/$CLANG_VERSION" "$PWD/clang"
 
-          git clone --depth=1 --branch "$GCC_BRANCH" "$AARCH64_GCC_REPO" gcc64
-          git clone --depth=1 --branch "$GCC_BRANCH" "$ARM_GCC_REPO" gcc32
+          git clone --depth=1 --branch "$GCC_TAG" "$AARCH64_GCC_REPO" gcc64
+          git clone --depth=1 --branch "$GCC_TAG" "$ARM_GCC_REPO" gcc32
 
           # Print the actual versions. A green build with the wrong clang is the
           # exact failure mode that cost the author a full rebuild cycle.
@@ -197,7 +214,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           make "$DEFCONFIG"
-          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/configs/droidspaces.config"
+          scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/configs/droidspaces.fragment"
           make olddefconfig
           cp .config "$GITHUB_WORKSPACE/merged.config"
 
@@ -214,7 +231,12 @@ jobs:
           # CROSS_COMPILE_ARM32 must be set or the compat vDSO step aborts:
           #   CROSS_COMPILE_ARM32 not defined or empty, the compat vDSO will not
           #   be built. Stop.
-          make -j"$(nproc)" \
+          #
+          # The target is named explicitly rather than relying on the default:
+          # arch/arm64/Makefile:166 selects Image.$(suffix_y)-dtb only when
+          # CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y, which is a config-dependent
+          # default. Naming the target makes the intent independent of that.
+          make -j"$(nproc)" "$ARTIFACT_NAME" \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE="$GITHUB_WORKSPACE/.src/gcc64/bin/aarch64-linux-android-" \

@@ -24,8 +24,13 @@ down. A moved tag or branch fails the build instead of drifting silently.
 | kernel | `lineage-22.2` | the branch the local build was validated on |
 | Droidspaces | `v6.6.0` (`cff50fa04d50472b607ba6822e8bf482b19cd427`) | upstream `main` would drift between runs |
 | clang | `clang-r416183b` from `master-kernel-build-2021` | see below |
-| aarch64 gcc | `aarch64-linux-android-4.9` @ `lineage-19.1` | `CROSS_COMPILE` |
-| arm gcc | `arm-linux-androideabi-4.9` @ `lineage-19.1` | `CROSS_COMPILE_ARM32` |
+| aarch64 gcc | `aarch64-linux-android-4.9` @ `android-12.1.0_r27` (AOSP) | `CROSS_COMPILE` |
+| arm gcc | `arm-linux-androideabi-4.9` @ `android-12.1.0_r27` (AOSP) | `CROSS_COMPILE_ARM32` |
+
+The gcc prebuilts come from `android.googlesource.com`, not the LineageOS
+GitHub mirror. The LineageOS mirrors carry branches only — there is no
+`android-12.1.0_r27` tag there at all — while AOSP has that tag. Checked with
+`git ls-remote` before pinning.
 
 ## Why these specific choices
 
@@ -71,6 +76,14 @@ the stale module.
 4.9.** Writing them into a fragment is harmless (Kconfig drops them with a
 warning) but they must not be asserted on.
 
+**`CONFIG_NETFILTER_XT_TARGET_MASQUERADE` does not exist in this 4.9 tree
+either.** Checked against all 1416 Kconfig files in `lineage-22.2`: the only
+MASQUERADE symbols are `NF_NAT_MASQUERADE_IPV4`, `IP_NF_TARGET_MASQUERADE`,
+`NF_NAT_MASQUERADE_IPV6` and `IP6_NF_TARGET_MASQUERADE`. The `XT_TARGET_`
+variant appears in newer kernels, so it is easy to copy in from a 5.x/6.x guide.
+It is left in the fragment as supplied (Kconfig drops it harmlessly), but the
+gate asserts it is *absent* so a future edit that reintroduces it fails loudly.
+
 ## The config gate
 
 `scripts/verify-config.sh` runs after `olddefconfig` and asserts the merged
@@ -84,10 +97,11 @@ exists because that class of failure produces a kernel that boots but cannot run
 containers.
 
 It was validated in both directions before use: a known-good config passes all
-33 checks, and each of seven deliberately broken variants fails exactly the
-check it should (paranoid-network enabled, paranoid-network line missing,
-`QCA_CLD_WLAN=m`, missing `NET_NS`, missing appended-DTB, a 4.9-nonexistent
-symbol present, missing `LTO_CLANG`).
+72 checks, and each of ten deliberately broken variants fails exactly the check
+it should — paranoid-network enabled, paranoid-network line missing,
+`QCA_CLD_WLAN=m`, missing `NET_NS`, missing `USER_NS`, missing `IP6_NF_NAT`
+(NAT66), missing `NF_NAT_IPV4` (legacy IPv4 NAT), missing appended-DTB, missing
+`LTO_CLANG`, and a 4.9-nonexistent symbol present.
 
 ## Usage
 
