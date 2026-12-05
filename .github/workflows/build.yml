@@ -94,6 +94,14 @@ jobs:
           clang/bin/clang --version | head -2 | tee -a clang-version.txt
 
       # CROSS_COMPILE_ARM32 is mandatory for the compat vDSO.
+      # AOSP's gcc-4.9 prebuilt is binutils plus gcc's wrapper scripts, not a
+      # gcc compiler driver -- and it does not need to be. The kernel builds
+      # with CC=clang, so the 4.9 trees are only used as assembler/linker.
+      # arch/arm64/kernel/vdso32/Makefile:7 takes the clang branch when cc-name
+      # is clang, where CC_ARM32 is clang with -no-integrated-as and
+      # CROSS_COMPILE_ARM32 is used only to locate ld. The `$(CROSS_COMPILE_ARM32)gcc`
+      # form appears in the else branch, which this build never takes.
+      # So assert the tools that are actually used, not a gcc driver.
       - name: Fetch AOSP GCC 4.9
         run: |
           set -euo pipefail
@@ -106,8 +114,18 @@ jobs:
             mkdir -p "$dst" && tar xzf "gcc-$dst.tar.gz" -C "$dst"
             rm -f "gcc-$dst.tar.gz"
           done
-          test -x gcc64/bin/aarch64-linux-android-gcc || { echo "gcc64 missing"; exit 1; }
-          test -x gcc32/bin/arm-linux-androideabi-gcc || { echo "gcc32 missing"; exit 1; }
+
+          # The tools this build actually invokes: as (via -no-integrated-as),
+          # ld/ld.gold (via CROSS_COMPILE_ARM32 and LTO linking), and objcopy.
+          for t in aarch64-linux-android arm-linux-androideabi; do
+            d=$([ "$t" = aarch64-linux-android ] && echo gcc64 || echo gcc32)
+            for tool in as ld ld.gold objcopy; do
+              p="$d/bin/$t-$tool"
+              [ -x "$p" ] || { echo "missing $p"; ls -l "$d/bin" | head -20; exit 1; }
+            done
+            "$d/bin/$t-as" --version | head -1 | tee "$d-as-version.txt"
+            "$d/bin/$t-ld" --version | head -1 | tee "$d-ld-version.txt"
+          done
 
       - name: Apply Droidspaces kernel patches
         run: |
