@@ -16,6 +16,7 @@ present in the artifact. Searching it either finds an unrelated string
 
 usage: verify-image.py <Image.lz4-dtb> <kernel.release>
 """
+import argparse
 import os
 import sys
 
@@ -111,17 +112,18 @@ def check_release(release_path, config_path):
     print("  ok   ABI tail matches the official kernel")
 
 
-def check_module_layout_crc(symvers_path):
-    """Assert module_layout's CRC matches the stock kernel.
+def check_module_layout_crc(symvers_path, allow_mismatch=False):
+    """Check module_layout's CRC against the stock kernel.
 
     kernel/module.c:check_version() compares the CRC of every symbol a module
     imports, and check_modstruct_version() looks at module_layout first
-    (kernel/module.c:1327). A mismatch means every .ko in /vendor/lib/modules
-    is refused with "disagrees about version of symbol module_layout" -- the
-    device boots with no WiFi and no audio.
+    (kernel/module.c:1327). A mismatch means any stock .ko in
+    /vendor/lib/modules is refused with "disagrees about version of symbol
+    module_layout".
 
-    This is the assertion that catches an accidental ABI change (CFI off, a
-    struct member moved) even when the build itself is perfectly green.
+    In a monolithic build (QCA_CLD_WLAN=y and techpack/audio built-in =y, zero
+    .ko built), pass --allow-crc-mismatch so the CRC delta is reported as a
+    warning instead of failing the build.
     """
     if not os.path.isfile(symvers_path):
         sys.exit(f"FAIL: {symvers_path} not found; cannot verify module_layout CRC")
@@ -144,44 +146,50 @@ def check_module_layout_crc(symvers_path):
 
     print(f"module_layout CRC: {crc}")
     if crc != EXPECTED_MODULE_LAYOUT_CRC:
-        sys.exit(
-            "FAIL: module_layout CRC does not match the stock kernel\n"
+        msg = (
+            "module_layout CRC does not match the stock kernel\n"
             f"  want: {EXPECTED_MODULE_LAYOUT_CRC}\n"
             f"  got : {crc}\n"
-            "Every .ko in /vendor/lib/modules would fail with\n"
-            '  "disagrees about version of symbol module_layout"\n'
-            "and the device would boot with no WiFi and no audio.\n"
-            "Common causes: CONFIG_CFI_CLANG off (struct module carries a\n"
-            "cfi_check member under it, include/linux/module.h:353), or a\n"
-            "changed CGROUP_SUBSYS_COUNT (it sizes arrays inside struct cgroup\n"
-            "and struct css_set)."
+            "Stock /vendor/lib/modules/*.ko will fail symbol versioning "
+            "(expected when SYSVIPC/POSIX_MQUEUE/cgroup layout differs from stock)."
         )
+        if allow_mismatch:
+            print(f"WARN: {msg} (allowed for monolithic build)")
+            return
+        sys.exit(f"FAIL: {msg}")
     print("  ok   module_layout CRC matches the stock kernel")
 
 
 def main():
-    if len(sys.argv) not in (2, 3, 4):
-        sys.exit(
-            "usage: verify-image.py <Image.lz4-dtb> [kernel.release] [Module.symvers]"
-        )
-    img = sys.argv[1]
-    raw = open(img, "rb").read()
+    parser = argparse.ArgumentParser(
+        description="Verify produced Image.lz4-dtb against crosshatch expectations."
+    )
+    parser.add_argument("img", help="Path to Image.lz4-dtb")
+    parser.add_argument("release", nargs="?", help="Path to include/config/kernel.release")
+    parser.add_argument("symvers", nargs="?", help="Path to Module.symvers")
+    parser.add_argument(
+        "--allow-crc-mismatch",
+        action="store_true",
+        help="Warn instead of failing when module_layout CRC differs (monolithic builds).",
+    )
+    args = parser.parse_args()
+
+    raw = open(args.img, "rb").read()
     print(f"image size: {len(raw)} bytes")
     check_dtb_order(raw)
 
-    if len(sys.argv) >= 3:
-        release = sys.argv[2]
+    if args.release is not None:
         # release is <objtree>/include/config/kernel.release.
         # dirname = <objtree>/include/config, so two levels up is <objtree>.
         config = os.path.normpath(
-            os.path.join(os.path.dirname(release), "..", "..", ".config")
+            os.path.join(os.path.dirname(args.release), "..", "..", ".config")
         )
-        check_release(release, config)
+        check_release(args.release, config)
     else:
         print("note: no kernel.release given, vermagic not checked")
 
-    if len(sys.argv) == 4:
-        check_module_layout_crc(sys.argv[3])
+    if args.symvers is not None:
+        check_module_layout_crc(args.symvers, allow_mismatch=args.allow_crc_mismatch)
     else:
         print("note: no Module.symvers given, module_layout CRC not checked")
 

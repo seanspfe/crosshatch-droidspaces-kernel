@@ -213,6 +213,20 @@ jobs:
           cat ../configs/droidspaces.fragment >> arch/arm64/configs/b1c1_defconfig
           tail -5 arch/arm64/configs/b1c1_defconfig
 
+      # SYSVIPC / POSIX_MQUEUE / CGROUP_* required by Droidspaces change
+      # genksyms CRCs against stock /vendor/lib/modules/*.ko on 4.9 (no kABI
+      # padding). Inlining techpack/audio here keeps audio working cleanly
+      # without loading vendor .ko files or relying on Magisk timing hacks.
+      - name: Inline techpack audio drivers (monolithic build)
+        run: |
+          set -euo pipefail
+          sed -i 's/=m$/=y/' kernel/techpack/audio/config/b1c1auto.conf
+          if grep -q '=m$' kernel/techpack/audio/config/b1c1auto.conf; then
+            echo "error: modular entries remain in b1c1auto.conf" >&2
+            exit 1
+          fi
+          grep '=y$' kernel/techpack/audio/config/b1c1auto.conf
+
       # CONFIG_LOCALVERSION_AUTO=y turns HEAD into the vermagic suffix, and
       # scripts/setlocalversion appends "-dirty" when the tree has uncommitted
       # changes. The official kernel is "4.9.337-gdf5cccf77f2a" with no suffix,
@@ -420,10 +434,10 @@ jobs:
               echo "  section not found in $any_ko" >&2
             fi
           else
-            echo "  no .ko found to measure" >&2
+            echo "  no .ko found (monolithic build)"
           fi
 
-          python3 scripts/verify-image.py "$IMG" \
+          python3 scripts/verify-image.py --allow-crc-mismatch "$IMG" \
             kernel/out/include/config/kernel.release \
             kernel/out/Module.symvers
 
@@ -433,18 +447,15 @@ jobs:
           #   kernel section (Image.lz4, LZ4 frame, no FDT inside): 20,293,282
           #   dtb section (separate, header field):                    823,504
           #   so stock Image.lz4-dtb = 21,116,786
-          # An earlier version of this comment said 20,293,282 was already the
-          # Image.lz4-dtb figure, which was wrong and made the band too tight.
           #
-          # Our image is legitimately larger: the Droidspaces fragment enables
-          # nftables, IPv6 NAT, macvlan, three extra cgroup subsystems and five
-          # namespace types that stock does not build. 24,007,483 is +13.7%,
-          # and the DTB part matches stock exactly (823,504), so the whole
-          # difference is kernel code.
+          # With modular audio (=m), our image was 24,007,483 (+13.7% over stock
+          # due to nftables, IPv6 NAT, macvlan, cgroups and namespaces). Inlining
+          # the 9 techpack/audio drivers (=y in b1c1auto.conf) adds ~2-4 MB into
+          # Image.lz4, well within the 64 MB boot partition.
           SIZE=$(stat -c%s "$IMG")
           OFFICIAL=21116786
           LOW=19500000
-          HIGH=25000000
+          HIGH=29000000
           echo "artifact size: $SIZE bytes"
           echo "  stock Image.lz4-dtb: $OFFICIAL"
           echo "  accepted range:      $LOW..$HIGH"
@@ -465,33 +476,24 @@ jobs:
             echo "vmlinux: not present"
           fi
 
-      # The kernel alone is not installable: /vendor/lib/modules ships 10 .ko
-      # whose vermagic and CRCs must match this exact kernel. Collect ours.
-      - name: Collect modules
+      # Monolithic build: QCA_CLD_WLAN=y and techpack/audio are compiled in-tree,
+      # so no .ko modules should be emitted and /vendor/lib/modules ABI mismatch
+      # is bypassed cleanly.
+      - name: Verify zero loadable modules
         run: |
           set -euo pipefail
-          mkdir -p out-modules
-          find kernel/out -name '*.ko' -print0 | xargs -0 -r cp -t out-modules/
-          ls -l out-modules | head -20
-          count=$(find out-modules -name '*.ko' | wc -l)
-          echo "module count: $count"
-          test "$count" -gt 0 || { echo "no modules produced"; exit 1; }
-          # Every module must carry this kernel's vermagic or it will be refused.
-          want=$(cat kernel/out/include/config/kernel.release)
-          echo "expected vermagic release: $want"
-          fail=0
-          for ko in out-modules/*.ko; do
-            got=$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}')
-            if [ "$got" != "$want" ]; then
-              echo "MISMATCH $ko: $got != $want"; fail=1
-            fi
-          done
-          test "$fail" -eq 0 || exit 1
-          echo "all modules match the kernel release"
+          ko_list=$(find kernel/out -name '*.ko' | sort)
+          count=$(printf '%s\n' "$ko_list" | sed '/^$/d' | wc -l)
+          echo "built .ko count: $count"
+          if [ "$count" -ne 0 ]; then
+            echo "error: expected 0 .ko modules in monolithic build, found:" >&2
+            printf '%s\n' "$ko_list" >&2
+            exit 1
+          fi
 
-      # Runs even when a gate above failed. When Verify artifact exits on a CRC
-      # or size failure, the .config, Module.symvers and image are exactly what
-      # is needed to work out why -- and that is when an ordinary upload step
+      # Runs even when a gate above failed. When Verify artifact exits on a
+      # failure, the .config, Module.symvers and image are exactly what is
+      # needed to work out why -- and that is when an ordinary upload step
       # would be skipped.
       - uses: actions/upload-artifact@v4
         if: always()
@@ -503,7 +505,6 @@ jobs:
             build.config
             Module.symvers
             kernel.release
-            out-modules/*.ko
             sha256sum.txt
             clang-version.txt
             kernel-rev.txt
