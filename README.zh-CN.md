@@ -89,6 +89,53 @@ GCC 预编译工具链直接拉取自 `android.googlesource.com`，而非 Lineag
 
 运行日志会完整记录解析后的内核提交号、实际使用的 clang 版本、vermagic、`struct module` 相关配置输入、`module_layout` CRC、DTB 顺序与大小、产物大小、`vmlinux` 大小、`.ko` 数量（`0`）以及 sha256 校验值。
 
+## How to 刷机（Pixel 3XL crosshatch）
+
+前提：bootloader 已解锁。从
+[Releases](https://github.com/seanspfe/crosshatch-droidspaces-kernel/releases)
+下载 `flash-boot-v3.img`（或更新版本），并与 `SHA256SUMS` 核对 SHA-256。
+本流程只写 `boot` 分区，不动 system/vendor/数据分区，bootloader 保持解锁，
+因此任何刷写失误都可以恢复。
+
+### 1. 先安全试用（临时启动，不写入任何分区）
+
+```bash
+adb reboot bootloader
+fastboot devices                      # 确认设备可见
+fastboot boot flash-boot-v3.img       # 从内存启动一次，不写分区
+```
+
+任何时候重启手机都会回到之前刷入的内核。
+
+### 2. 开机后验证
+
+```bash
+adb shell uname -r                    # 期望: 4.9.337-gdf5cccf77f2a
+adb shell su -c id                    # 期望 uid=0（Magisk root）
+adb shell cat /proc/cgroups           # cpu/cpuset/blkio/memory/devices/pids/net_prio 应 enabled
+```
+
+再手动确认 WiFi、触摸、声音（听筒+话筒），并在 Droidspaces App 里启动一次容器。
+
+### 3. 验证无误后永久刷入
+
+```bash
+adb reboot bootloader
+fastboot flash boot flash-boot-v3.img
+fastboot reboot
+```
+
+### 回退
+
+始终保留一份原厂 boot 备份（含 Magisk）。出现任何异常（包括 bootloop）时：
+
+```bash
+adb reboot bootloader                 # 无法开机时：长按 电源+音量下 进入 fastboot
+fastboot flash boot boot-backup-magisk.img
+fastboot reboot
+```
+
+使用本镜像期间**不要**重新锁定 bootloader，也不要使用 `--slot=all` 刷写。
 ## 校验门禁（Gates）
 
 由于 LTO 链接阶段耗时最长，而错误配置或错误 vermagic 会令最终产物彻底无效，因此所有低成本校验均安排在编译之前执行：

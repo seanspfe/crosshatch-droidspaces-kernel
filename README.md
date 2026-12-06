@@ -196,6 +196,55 @@ the vermagic, `struct module` config inputs, the `module_layout` CRC, DTB
 order and sizes, the artifact size, `vmlinux` size, built `.ko` count (`0`),
 and sha256.
 
+## How to flash (Pixel 3XL crosshatch)
+
+Requires an unlocked bootloader. Download `flash-boot-v3.img` (or newer) from
+the [Releases](https://github.com/seanspfe/crosshatch-droidspaces-kernel/releases)
+page and verify its SHA-256 against `SHA256SUMS`. This only touches the `boot`
+partition — system, vendor, and data are never modified, and the bootloader
+stays unlocked, so a bad flash is always recoverable.
+
+### 1. Try it safely first (temporary boot, nothing written)
+
+```bash
+adb reboot bootloader
+fastboot devices                      # confirm the device is visible
+fastboot boot flash-boot-v3.img       # boots once from RAM, no partition write
+```
+
+Rebooting at any point returns the phone to the previously flashed kernel.
+
+### 2. Verify after boot
+
+```bash
+adb shell uname -r                    # expect: 4.9.337-gdf5cccf77f2a
+adb shell su -c id                    # expect uid=0 (Magisk root)
+adb shell cat /proc/cgroups           # cpu/cpuset/blkio/memory/devices/pids/net_prio enabled
+```
+
+Then check WiFi, touch, audio (mic + speaker), and start a container in the
+Droidspaces app.
+
+### 3. Flash permanently once verified
+
+```bash
+adb reboot bootloader
+fastboot flash boot flash-boot-v3.img
+fastboot reboot
+```
+
+### Rollback
+
+Keep the stock boot image (with Magisk) backed up. If anything misbehaves,
+including a bootloop:
+
+```bash
+adb reboot bootloader                 # or hold Power + Volume Down to enter fastboot
+fastboot flash boot boot-backup-magisk.img
+fastboot reboot
+```
+
+Do **not** relock the bootloader or flash with `--slot=all` while using this image.
 ## Gates
 
 Everything cheap runs before the build, because the LTO link is the slowest
